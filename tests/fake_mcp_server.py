@@ -32,6 +32,14 @@ TOOLS = [
     {"name": "noisy", "inputSchema": {"type": "object"}},
     {"name": "getenv", "inputSchema": {"type": "object"}},
 ]
+#: ttlMs for the first, second... page of a cacheable result; the last repeats.
+TTLS = [int(ttl) for ttl in os.environ.get("FAKE_MCP_TTL_MS", "").split(",") if ttl]
+
+
+def cacheable(result, page=0):
+    if TTLS:
+        result.update(ttlMs=TTLS[min(page, len(TTLS) - 1)], cacheScope="private")
+    return result
 
 
 def log(message):
@@ -97,14 +105,14 @@ def call_tool(params):
 def handle(method, params):
     if method == "tools/list":
         if params.get("cursor") == "page-2":
-            return {"tools": TOOLS[3:]}
-        return {"tools": TOOLS[:3], "nextCursor": "page-2"}
+            return cacheable({"tools": TOOLS[3:]}, page=1)
+        return cacheable({"tools": TOOLS[:3], "nextCursor": "page-2"})
     if method == "tools/call":
         return call_tool(params)
     if method == "resources/list":
-        return {"resources": [{"uri": "mem://notes", "name": "notes"}]}
+        return cacheable({"resources": [{"uri": "mem://notes", "name": "notes"}]})
     if method == "resources/read":
-        return {"contents": [{"uri": params["uri"], "text": "remember the milk"}]}
+        return cacheable({"contents": [{"uri": params["uri"], "text": "remember the milk"}]})
     if method == "prompts/get":
         who = (params.get("arguments") or {}).get("who", "")
         return {

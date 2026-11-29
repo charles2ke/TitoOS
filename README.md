@@ -485,6 +485,15 @@ def researcher(ctx):
   exits is started again on the next call. A request that was in flight when
   it died raises rather than being retried, since a tool call may already have
   had its effect. `timeout` bounds each request and `max_bytes` each message.
+- **Caching.** A 2026-07-28 server says how long each list of tools,
+  resources, resource templates or prompts stays fresh (`ttlMs`), and titoos
+  reuses the list for that long on the same connection, so agents can call
+  `list_tools` every tick without a round trip each time. A list is fetched
+  every time if any of its pages says `ttlMs: 0` (or gives none), and the tool
+  list is fetched again early if a tool call finds it out of date. The cache
+  belongs to one integration, with one set of credentials, so either
+  `cacheScope` allows it. `read_resource` always asks the server;
+  `cache=False` makes the lists do the same.
 - **What titoos does not do.** It declares no client capabilities, so it
   answers a server's `ping` and refuses anything else a server asks of it —
   sampling, elicitation, roots. Over HTTP, a 2026-07-28 server's tools whose
@@ -757,6 +766,7 @@ Things to know:
 | The first call to a stdio MCP server takes `timeout` seconds | The server ignored the 2026-07-28 `server/discover` probe instead of answering it with an error, so titoos waited it out before falling back to `initialize`. Pin the revision it speaks, e.g. `McpIntegration(..., protocol_version="2025-11-25")`. |
 | `MCP server 'x' rejected initialize with HTTP 404` (or `405`) | `url=` is not a Streamable HTTP endpoint — often the server only speaks the deprecated HTTP+SSE transport, which titoos does not support. Point `url=` at its Streamable HTTP endpoint (commonly `/mcp`), or run it with `command=`. |
 | `tool 'x' was excluded: ...` | The server annotated that tool's arguments with an invalid `x-mcp-header`, so the tool is left out of `list_tools`; the reason names the problem in the server's schema. |
+| `list_tools` misses a tool the server just added | The server's `ttlMs` said the previous list was still fresh, so titoos reused it. It is fetched again once that time passes; pass `McpIntegration(..., cache=False)` to ask every time. |
 | `... redirect to ... not followed` / `redirects are not followed` | MCP and A2A never follow redirects, so credentials cannot leak to another server. Configure the final URL. |
 | `the agent card only offers ... at another origin (...)` | The peer's card points requests at another host, and titoos will not send the peer's `headers` there on the card's say-so. If you trust that host, pass it as `A2APeer(url, endpoint=...)`. |
 | `... if the agent speaks A2A 0.3, pass A2APeer(protocol_version='0.3')` | With `endpoint=` there is no card to read the version from, so titoos assumed A2A 1.0 and the peer refused it. Add `protocol_version="0.3"` for a 0.3 agent. |
