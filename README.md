@@ -393,7 +393,7 @@ kernel.run()
 | `ShellIntegration` | `run`, `describe` |
 | `ClockIntegration` | `now`, `timestamp`, `monotonic`, `sleep`, `describe` |
 | `McpIntegration` | `list_tools`, `call_tool`, `list_resources`, `list_resource_templates`, `read_resource`, `list_prompts`, `get_prompt`, `server_info`, `describe` |
-| `A2AIntegration` | `send_message`, `get_task`, `cancel_task`, `agent_card`, `describe` |
+| `A2AIntegration` | `send_message`, `get_task`, `list_tasks`, `cancel_task`, `agent_card`, `describe` |
 
 An integration call happens inside the running `step()`, so it is covered by
 the tick barrier like any other work: results only reach other agents through
@@ -538,6 +538,14 @@ def clerk(ctx):
   up. A failed task is an answer (`state == "failed"`); a peer that refuses a
   request raises `JsonRpcError` with A2A's error `code`, such as `-32001` for
   `TaskNotFoundError`.
+- **Listing tasks.** `list_tasks` returns an `A2ATaskList`: one page of the
+  tasks a peer lets you see, most recently updated first, as `A2AResult`s in
+  `tasks`, with `total_size` and `next_page_token` (`None` on the last page;
+  otherwise pass it back as `page_token=`). Filter with `context_id=`,
+  `state=` (such as `"working"`) and `updated_after=` (a time-zone-aware
+  `datetime` or ISO 8601 string); `page_size=` is 1 to 100. Artifacts are left
+  out unless `include_artifacts=True`. Listing needs an A2A 1.0 peer: 0.3's
+  JSON-RPC binding has no such method.
 
 ### Writing your own
 

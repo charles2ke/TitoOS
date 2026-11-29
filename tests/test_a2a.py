@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
@@ -162,6 +163,31 @@ class _A2AHandler(BaseHTTPRequestHandler):
             return {"result": _task("t-slow", "ctx-1", "COMPLETED", artifacts=[{"text": "finally"}])}
         if method == "CancelTask":
             return {"result": _task(params["id"], "ctx-1", "CANCELED")}
+        if method == "ListTasks":
+            tasks = [
+                _task("t-3", "ctx-2", "WORKING"),
+                _task("t-2", "ctx-1", "COMPLETED", artifacts=[{"text": "done"}]),
+                _task("t-1", "ctx-1", "WORKING", says="busy"),
+            ]
+            tasks = [
+                task
+                for task in tasks
+                if params.get("contextId", task["contextId"]) == task["contextId"]
+                and params.get("status", task["status"]["state"]) == task["status"]["state"]
+            ]
+            if not params.get("includeArtifacts"):
+                for task in tasks:
+                    task.pop("artifacts", None)
+            start, size = int(params.get("pageToken", 0)), params.get("pageSize", 50)
+            more = start + size < len(tasks)
+            result = {
+                "tasks": tasks[start : start + size],
+                "nextPageToken": str(start + size) if more else "",
+                "pageSize": size,
+                "totalSize": len(tasks),
+            }
+            # Like protobuf's JSON, leave out empty fields.
+            return {"result": {key: value for key, value in result.items() if value}}
         return {"error": {"code": -32601, "message": "Method not found"}}
 
     def _v03(self, method: str, params: dict) -> dict:
@@ -270,6 +296,82 @@ def test_a2a_reports_failed_tasks_and_refusals(agent_server):
         a2a.send_message("ghost", "hello")
 
 
+def test_a2a_lists_tasks_page_by_page(agent_server):
+    a2a = A2AIntegration({"helper": agent_server.base})
+    first = a2a.list_tasks("helper", page_size=2)
+    second = a2a.list_tasks("helper", page_size=2, page_token=first.next_page_token)
+
+    assert [(task.task_id, task.state, task.text) for task in first.tasks + second.tasks] == [
+        ("t-3", "working", ""),
+        ("t-2", "completed", ""),  # artifacts are left out unless asked for
+        ("t-1", "working", "busy"),
+    ]
+    assert (first.next_page_token, first.page_size, first.total_size) == ("2", 2, 3)
+    assert second.next_page_token is None
+    assert [body["method"] for _, body in agent_server.posts()] == ["ListTasks", "ListTasks"]
+    assert [body["params"] for _, body in agent_server.posts()] == [
+        {"pageSize": 2},
+        {"pageSize": 2, "pageToken": "2"},
+    ]
+
+
+def test_a2a_list_tasks_sends_its_filters(agent_server):
+    a2a = A2AIntegration({"helper": agent_server.base})
+    an_hour_east = timezone(timedelta(hours=1))
+    done = a2a.list_tasks(
+        "helper",
+        context_id="ctx-1",
+        state="completed",
+        history_length=0,
+        updated_after=datetime(2026, 1, 31, 10, 30, tzinfo=an_hour_east),
+        include_artifacts=True,
+    )
+    # protobuf's JSON leaves an empty page with no tasks, token or total.
+    waiting = a2a.list_tasks("helper", state="input-required", updated_after="2026-01-31T09:30:00.25Z")
+
+    assert ([(task.task_id, task.text) for task in done.tasks], done.total_size) == ([("t-2", "done")], 1)
+    assert (waiting.tasks, waiting.next_page_token, waiting.total_size) == ((), None, 0)
+    assert [body["params"] for _, body in agent_server.posts()] == [
+        {
+            "contextId": "ctx-1",
+            "status": "TASK_STATE_COMPLETED",
+            "historyLength": 0,
+            "statusTimestampAfter": "2026-01-31T09:30:00Z",
+            "includeArtifacts": True,
+        },
+        {"status": "TASK_STATE_INPUT_REQUIRED", "statusTimestampAfter": "2026-01-31T09:30:00.250000Z"},
+    ]
+
+
+@pytest.mark.parametrize(
+    "arguments, match",
+    [
+        ({"page_size": 0}, "page_size must be an integer from 1 to 100"),
+        ({"page_size": 101}, "page_size must be an integer from 1 to 100"),
+        ({"state": "sleeping"}, "unknown task state 'sleeping'; choose one of submitted, working"),
+        ({"context_id": ""}, "context_id must be a non-empty string"),
+        ({"updated_after": "2026-01-31T09:30:00"}, "updated_after needs a time zone"),
+        ({"updated_after": "yesterday"}, "datetime or an ISO 8601 timestamp"),
+        ({"include_artifacts": "yes"}, "include_artifacts must be True or False"),
+    ],
+)
+def test_a2a_list_tasks_checks_its_arguments_before_calling(arguments, match):
+    a2a = A2AIntegration({"helper": "http://127.0.0.1:9"})  # never contacted
+    with pytest.raises(IntegrationError, match=match):
+        a2a.list_tasks("helper", **arguments)
+
+
+def test_a2a_0_3_agents_cannot_list_tasks(agent_server):
+    agent_server.card = agent_server.v03_card()
+    with pytest.raises(IntegrationError, match="speaks A2A 0.3, whose JSON-RPC binding cannot list tasks"):
+        A2AIntegration({"old": agent_server.base}).list_tasks("old")
+    assert agent_server.posts() == []
+
+    guessed = A2APeer(agent_server.base, endpoint=f"{agent_server.base}/rpc03")
+    with pytest.raises(JsonRpcError, match="may speak A2A 0.3, which cannot list tasks"):
+        A2AIntegration({"old": guessed}).list_tasks("old")
+
+
 def test_a2a_speaks_0_3_to_a_0_3_agent(agent_server):
     agent_server.card = agent_server.v03_card()
     a2a = A2AIntegration({"old": agent_server.base})
@@ -350,12 +452,13 @@ def test_agents_message_a2a_peers_through_the_kernel(agent_server):
 
     def worker(ctx):
         seen.append(ctx.call("a2a", "send_message", "helper", "hello").text)
+        seen.append(ctx.call("a2a", "list_tasks", "helper", page_size=1).total_size)
         ctx.exit()
 
     kernel.spawn("worker", worker)
     kernel.run(max_ticks=3)
     kernel.shutdown()
-    assert seen == ["hi there"]
+    assert seen == ["hi there", 3]
 
 
 @pytest.mark.parametrize(

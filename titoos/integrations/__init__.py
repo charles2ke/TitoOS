@@ -21,7 +21,7 @@ from .base import (
     normalize_allowlist,
     redact,
 )
-from .a2a import A2AIntegration, A2APeer, A2AResult
+from .a2a import A2AIntegration, A2APeer, A2AResult, A2ATaskList
 from .clock import ClockIntegration
 from .files import FileSystemIntegration
 from .http import HttpIntegration, HttpResponse
@@ -33,6 +33,7 @@ __all__ = [
     "A2AIntegration",
     "A2APeer",
     "A2AResult",
+    "A2ATaskList",
     "ClockIntegration",
     "CommandResult",
     "FileSystemIntegration",
