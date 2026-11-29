@@ -7,9 +7,10 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, Callable
 
 from .integrations.base import IntegrationProxy
-from .message import Message
+from .message import BROADCAST, Message, _make_message
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
+    from .bus import _Outbox
     from .kernel import Kernel
 
 
@@ -45,12 +46,36 @@ class Context:
     agent: "Agent"
     tick: int
     inbox: list[Message] = field(default_factory=list)
+    #: Set by the kernel for the duration of a tick: where :meth:`send` and
+    #: :meth:`broadcast` hold messages until the tick barrier.
+    _outbox: "_Outbox | None" = field(default=None, init=False, repr=False, compare=False)
 
     def send(self, to: str, payload: Any = None, **metadata: Any) -> Message:
-        return self.kernel.bus.post(self.agent.name, to, payload, **metadata)
+        """Send ``payload`` to the agent named ``to``; it arrives next tick.
+
+        An unknown recipient raises :class:`KeyError` at once. Messages sent
+        during a tick are delivered at the barrier, sender by sender in
+        registration order and in the order each agent sent them, so the
+        order of a mailbox is the same with any backend.
+        """
+        message = _make_message(self.agent.name, to, payload, metadata)
+        bus = self.kernel.bus
+        outbox = self._outbox
+        if outbox is None:
+            bus.send(message)
+            return message
+        bus.check_recipient(to)
+        if not outbox.stage(message):
+            bus.send(message)
+        return message
 
     def broadcast(self, payload: Any = None, **metadata: Any) -> Message:
-        return self.kernel.bus.broadcast(self.agent.name, payload, **metadata)
+        """Send ``payload`` to every other agent, arriving next tick.
+
+        Recipients are fixed at the tick barrier, so the broadcast also
+        reaches agents spawned during the same tick.
+        """
+        return self.send(BROADCAST, payload, **metadata)
 
     def spawn(self, agent: "Agent") -> "Agent":
         """Register ``agent`` as a child of the running agent.

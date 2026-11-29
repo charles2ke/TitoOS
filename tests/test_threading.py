@@ -3,7 +3,7 @@ import time
 
 import pytest
 
-from titoos import Agent, AgentState, Kernel
+from titoos import Agent, AgentState, FunctionAgent, Kernel
 
 
 class Counter(Agent):
@@ -104,6 +104,63 @@ def test_concurrent_broadcasts_are_all_delivered():
         kernel.run(max_ticks=5)
 
     assert counts == {f"a{i}": 7 for i in range(8)}
+
+
+def test_mail_arrives_in_registration_order_despite_completion_order():
+    kernel = Kernel(max_workers=4)
+    seen = []
+
+    def sender(delay):
+        def step(ctx):
+            time.sleep(delay)
+            ctx.send("sink", f"{ctx.agent.name}-1")
+            ctx.send("sink", f"{ctx.agent.name}-2")
+            ctx.exit()
+
+        return step
+
+    def sink(ctx):
+        if not ctx.inbox:
+            ctx.wait()
+            return
+        seen.extend(m.payload for m in ctx.inbox)
+        ctx.exit()
+
+    for i in range(3):
+        kernel.spawn(f"s{i}", sender(0.03 * (3 - i)))  # s0 finishes last
+    kernel.spawn("sink", sink)
+
+    with kernel:
+        kernel.run(max_ticks=5)
+
+    assert seen == ["s0-1", "s0-2", "s1-1", "s1-2", "s2-1", "s2-2"]
+
+
+@pytest.mark.parametrize("max_workers", [1, 4])
+def test_broadcast_reaches_an_agent_spawned_in_the_same_tick(max_workers):
+    kernel = Kernel(max_workers=max_workers)
+    heard = []
+
+    def announcer(ctx):
+        ctx.broadcast("news")
+        ctx.exit()
+
+    def parent(ctx):
+        time.sleep(0.05)  # spawn well after the broadcast was sent
+        ctx.spawn(FunctionAgent("child", child))
+        ctx.exit()
+
+    def child(ctx):
+        heard.extend(m.payload for m in ctx.inbox)
+        ctx.exit()
+
+    kernel.spawn("announcer", announcer)
+    kernel.spawn("parent", parent)
+
+    with kernel:
+        kernel.run(max_ticks=5)
+
+    assert heard == ["news"]
 
 
 def test_reports_are_deterministic_despite_completion_order():

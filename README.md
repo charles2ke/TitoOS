@@ -172,15 +172,23 @@ Threading does not change results. The scheduler guarantees:
 - **Wake-ups are deterministic.** A waiting agent runs on a tick if and only if
   its mailbox was non-empty at that tick's boundary, never depending on which
   worker happened to run first.
+- **Mail order is deterministic.** What agents send with `ctx.send` and
+  `ctx.broadcast` is held until every agent of the tick has finished, then
+  delivered sender by sender in registration order, each sender's messages in
+  the order it sent them. A broadcast goes to every other agent registered at
+  that point, including one spawned during the same tick.
 - **Reports are deterministic.** `TickReport.ran` and `.failed` list agents in
   registration order, not completion order.
 - **Failures stay isolated.** An agent raising in a worker thread is marked
   `FAILED` and recorded in `kernel.errors` like in serial mode.
 
-Known limitation: an agent spawned mid-tick registers its mailbox immediately,
-so whether a `ctx.broadcast()` made during that same tick reaches it depends on
-worker timing. Spawn and broadcast in the same tick are therefore not yet
-deterministic; sequence them across ticks if it matters.
+Known limitation: `ctx.send` checks that its recipient exists when it is
+called, so a message to an agent that *another* agent spawns during the same
+tick only succeeds if the spawn happened first, which across worker threads
+depends on timing. Have the spawning agent send it, or send on the next tick.
+A message posted straight to `kernel.bus` from inside `step()` bypasses this:
+it lands ahead of the tick's `ctx.send` mail, in whatever order the workers
+posted it.
 
 `MessageBus` is thread-safe, and `ctx.send`, `ctx.broadcast`, and `ctx.spawn`
 may all be called from worker threads. Agents that share their own mutable
