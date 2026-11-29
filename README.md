@@ -28,7 +28,7 @@ things a multi-agent system otherwise has to reinvent:
 - **A dashboard.** A browser GUI to watch agents, mailboxes and ticks, and to
   step, run and message the kernel by hand.
 
-Requires Python 3.10+ and nothing else; the test extra pulls in `pytest`, and
+Requires Python 3.11+ and nothing else; the test extra pulls in `pytest`, and
 the CUDA backend uses PyTorch or CuPy only if you install one.
 
 ## Contents
