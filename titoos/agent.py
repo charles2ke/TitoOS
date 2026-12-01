@@ -64,8 +64,8 @@ class Context:
         if outbox is None:
             bus.send(message)
             return message
-        bus.check_recipient(to)
-        if not outbox.stage(message):
+        recipient = bus._recipient_mailbox(to)
+        if not outbox.stage(message, recipient):
             bus.send(message)
         return message
 

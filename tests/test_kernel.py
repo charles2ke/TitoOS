@@ -1,3 +1,4 @@
+import threading
 from unittest import mock
 
 import pytest
@@ -183,6 +184,56 @@ def test_mail_for_an_agent_unregistered_mid_tick_is_dropped():
 
     assert kernel.errors == []
     assert "doomed" not in kernel.bus.mailboxes()
+
+
+@pytest.mark.parametrize("max_workers", [1, 4])
+def test_staged_mail_is_not_delivered_to_a_replacement(max_workers):
+    kernel = Kernel(max_workers=max_workers)
+    sent = threading.Event()
+
+    def sender(ctx):
+        ctx.send("worker", "old")
+        ctx.broadcast("news")
+        sent.set()
+        ctx.exit()
+
+    def replace(ctx):
+        assert sent.wait(timeout=5)
+        ctx.kernel.unregister("worker")
+        ctx.kernel.spawn("worker", lambda ctx: ctx.wait())
+        ctx.send("worker", "new")
+        ctx.kernel.bus.register("worker")
+        ctx.send("worker", "also new")
+        ctx.exit()
+
+    kernel.spawn("sender", sender)
+    kernel.spawn("replacer", replace)
+    kernel.spawn("worker", lambda ctx: ctx.wait())
+
+    with kernel:
+        kernel.run(max_ticks=1)
+
+    assert kernel.errors == []
+    assert [m.payload for m in kernel.bus.receive("worker")] == [
+        "news", "new", "also new"
+    ]
+
+
+def test_staged_mail_is_not_delivered_after_mailboxes_are_loaded():
+    kernel = Kernel()
+
+    def sender(ctx):
+        ctx.send("worker", "old")
+        ctx.kernel.bus.load(ctx.kernel.bus.dump())
+        ctx.send("worker", "new")
+        ctx.exit()
+
+    kernel.spawn("sender", sender)
+    kernel.spawn("worker", lambda ctx: ctx.wait())
+    kernel.run(max_ticks=1)
+
+    assert kernel.errors == []
+    assert [m.payload for m in kernel.bus.receive("worker")] == ["new"]
 
 
 def test_a_context_kept_past_its_tick_still_sends():

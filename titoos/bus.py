@@ -46,30 +46,39 @@ class MessageBus:
 
     def check_recipient(self, to: str) -> None:
         """Raise the :class:`KeyError` :meth:`send` would for an unknown ``to``."""
-        # A lone membership test is atomic, so the common case takes no lock;
-        # listing the mailboxes for the error message does.
-        if to in self._mailboxes or to == BROADCAST:
-            return
+        self._recipient_mailbox(to)
+
+    def _recipient_mailbox(self, to: str) -> deque[Message] | None:
+        if to == BROADCAST:
+            return None
         with self._lock:
-            if to not in self._mailboxes:
+            mailbox = self._mailboxes.get(to)
+            if mailbox is None:
                 raise self._unknown_recipient(to)
+            return mailbox
 
     def _unknown_recipient(self, to: str) -> KeyError:
         known = ", ".join(sorted(self._mailboxes)) or "none"
         return KeyError(f"unknown recipient: {to!r}; mailboxes: {known}")
 
-    def deliver(self, messages: Iterable[Message]) -> None:
+    def deliver(
+        self, messages: Iterable[Message | tuple[Message, deque[Message] | None]]
+    ) -> None:
         """Deliver ``messages`` in order, taking the lock once for the batch.
 
         The kernel uses this at the tick barrier for the messages agents sent
         during the tick. Their recipients were checked when they were sent, so
-        a message whose recipient has lost its mailbox since is dropped, as it
-        would have been along with the mailbox, instead of raising. Broadcasts
+        a message whose recipient's mailbox was removed or replaced is dropped,
+        as it would have been along with the mailbox. Broadcasts
         reach every mailbox other than the sender's that exists *now*.
         """
         with self._lock:
             mailboxes = self._mailboxes
-            for message in messages:
+            for item in messages:
+                if isinstance(item, Message):
+                    message, recipient = item, mailboxes.get(item.to)
+                else:
+                    message, recipient = item
                 to = message.to
                 if to == BROADCAST:
                     sender = message.sender
@@ -78,7 +87,7 @@ class MessageBus:
                             mailbox.append(message)
                     continue
                 mailbox = mailboxes.get(to)
-                if mailbox is not None:
+                if mailbox is not None and mailbox is recipient:
                     mailbox.append(message)
 
     def post(self, sender: str, to: str, payload: Any = None, **metadata: Any) -> Message:
@@ -179,9 +188,9 @@ class _Outbox:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._messages: list[Message] | None = []
+        self._messages: list[tuple[Message, deque[Message] | None]] | None = []
 
-    def stage(self, message: Message) -> bool:
+    def stage(self, message: Message, recipient: deque[Message] | None) -> bool:
         """Hold ``message`` for the barrier; ``False`` once the outbox closed.
 
         A context used after its tick, e.g. from a thread the step started,
@@ -191,10 +200,10 @@ class _Outbox:
             messages = self._messages
             if messages is None:
                 return False
-            messages.append(message)
+            messages.append((message, recipient))
             return True
 
-    def close(self) -> list[Message]:
+    def close(self) -> list[tuple[Message, deque[Message] | None]]:
         """Stop staging and return the held messages in the order sent."""
         with self._lock:
             messages, self._messages = self._messages, None
