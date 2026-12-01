@@ -20,6 +20,7 @@ import copy
 import itertools
 import json
 import logging
+import math
 import os
 import shutil
 import signal
@@ -929,6 +930,16 @@ class _Session:
     tools: dict[str, dict[str, Any]] | None = None
     tool_headers: dict[str, dict[str, tuple[str, ...]]] = field(default_factory=dict)
     rejected_tools: dict[str, str] = field(default_factory=dict)
+    #: List results still fresh by their ttlMs: method -> (monotonic expiry, items).
+    listings: dict[str, tuple[float, list[dict[str, Any]]]] = field(default_factory=dict)
+
+
+def _fresh_for(result: Mapping[str, Any]) -> float:
+    """How many seconds ``result`` stays fresh, by its ``ttlMs`` hint."""
+    ttl = result.get("ttlMs")
+    if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or not 0 < ttl < math.inf:
+        return 0.0
+    return ttl / 1000
 
 
 def _tool_allowlist(names: Iterable[str] | None) -> frozenset[str] | None:
@@ -973,6 +984,11 @@ class McpIntegration(Integration):
     being retried: a tool call may already have had its effect. ``timeout``
     bounds each request; for an SSE response it is checked between events,
     so one read can overrun it by at most the same amount again.
+
+    A 2026-07-28 server says how long each list of tools, resources,
+    resource templates or prompts stays fresh (``ttlMs``), and the list is
+    reused for that long on the same connection; ``cache=False`` asks every
+    time. Resource contents are always read afresh.
     """
 
     name = "mcp"
@@ -1001,6 +1017,7 @@ class McpIntegration(Integration):
         protocol_version: str | None = None,
         timeout: float = 30.0,
         max_bytes: int = 8 << 20,
+        cache: bool = True,
     ) -> None:
         super().__init__(name)
         if (command is None) == (url is None):
@@ -1016,6 +1033,7 @@ class McpIntegration(Integration):
             )
         self.timeout = timeout
         self.max_bytes = max_bytes
+        self.cache = bool(cache)
         self.protocol_version = protocol_version
         self.allowed_tools = _tool_allowlist(allowed_tools)
         self.transport = "stdio" if command is not None else "http"
@@ -1034,6 +1052,10 @@ class McpIntegration(Integration):
             self.url = check_url(url, "url")
             self.headers = check_headers(headers)
         self._lock = threading.RLock()
+        self._list_locks = {
+            method: threading.Lock()
+            for method in ("tools/list", "resources/list", "resources/templates/list", "prompts/list")
+        }
         self._session: _Session | None = None
         self._ids = itertools.count(1)
 
@@ -1053,6 +1075,7 @@ class McpIntegration(Integration):
         summary["allowed_tools"] = sorted(self.allowed_tools) if self.allowed_tools is not None else None
         summary["protocol_version"] = self.protocol_version
         summary["timeout"] = self.timeout
+        summary["cache"] = self.cache
         return summary
 
     def server_info(self) -> dict[str, Any]:
@@ -1164,21 +1187,45 @@ class McpIntegration(Integration):
         return self.allowed_tools is None or name in self.allowed_tools
 
     def _list(
-        self, method: str, key: str, operation: str
+        self, method: str, key: str, operation: str, *, fresh: bool = False
     ) -> tuple[list[dict[str, Any]], _Session]:
+        """Every page of ``method``'s ``key`` list. Unless ``fresh``, the last
+        listing is reused while every page of it is within its ``ttlMs``."""
+        with self._list_locks[method]:
+            return self._list_locked(method, key, operation, fresh=fresh)
+
+    def _list_locked(
+        self, method: str, key: str, operation: str, *, fresh: bool = False
+    ) -> tuple[list[dict[str, Any]], _Session]:
+        if self.cache and not fresh:
+            session = self._connect(operation)
+            with self._lock:
+                expires, listed = session.listings.get(method, (0.0, None))
+            if listed is not None and time.monotonic() < expires:
+                return copy.deepcopy(listed), session
         items: list[dict[str, Any]] = []
         cursor: str | None = None
         seen: set[str] = set()
+        expires = math.inf
         for _ in range(_MAX_PAGES):
             result, session = self._request(
                 method, {} if cursor is None else {"cursor": cursor}, operation
             )
+            expires = min(expires, time.monotonic() + _fresh_for(result))
             page = result.get(key, [])
             if not isinstance(page, list):
                 raise self._fail(f"{method} returned a malformed {key!r} list", operation)
             items.extend(page)
             cursor = result.get("nextCursor")
             if cursor is None or cursor == "":
+                # ttlMs is new in 2026-07-28; older revisions never promised freshness.
+                cacheable = self.cache and session.era == "modern" and time.monotonic() < expires
+                kept = copy.deepcopy(items) if cacheable else None
+                with self._lock:
+                    if kept is None:
+                        session.listings.pop(method, None)  # never serve an older list
+                    else:
+                        session.listings[method] = (expires, kept)
                 return items, session
             if not isinstance(cursor, str):
                 raise self._fail(f"{method} returned a malformed cursor", operation)
@@ -1187,8 +1234,12 @@ class McpIntegration(Integration):
             seen.add(cursor)
         raise self._fail(f"{method} returned more than {_MAX_PAGES} pages", operation)
 
-    def _load_tools(self, operation: str) -> dict[str, dict[str, Any]]:
-        listed, session = self._list("tools/list", "tools", operation)
+    def _load_tools(self, operation: str, *, fresh: bool = False) -> dict[str, dict[str, Any]]:
+        with self._list_locks["tools/list"]:
+            return self._load_tools_locked(operation, fresh=fresh)
+
+    def _load_tools_locked(self, operation: str, *, fresh: bool = False) -> dict[str, dict[str, Any]]:
+        listed, session = self._list_locked("tools/list", "tools", operation, fresh=fresh)
         # Only HTTP mirrors arguments into headers, so only HTTP clients
         # must screen the annotations (stdio may ignore them).
         screen = session.era == "modern" and self.transport == "http"
@@ -1250,7 +1301,7 @@ class McpIntegration(Integration):
                     continue
                 if code == _HEADER_MISMATCH and method == "tools/call" and not refreshed:
                     refreshed = True
-                    self._load_tools(operation)
+                    self._load_tools(operation, fresh=True)
                     session = self._connect(operation)
                     continue
                 raise JsonRpcError(

@@ -235,6 +235,26 @@ def test_resources_and_prompts(mcp_log):
     assert "resultType" not in prompt
 
 
+@pytest.mark.parametrize(
+    "ttls, requests",
+    [
+        ("60000", [2, 1, 2]),  # both pages of tools fetched once; contents always read
+        ("60000,0", [4, 1, 2]),  # a stale second page makes the whole tool list stale
+    ],
+)
+def test_stdio_reuses_lists_while_the_server_says_they_are_fresh(mcp_log, ttls, requests):
+    mcp = stdio_server("modern", mcp_log, env={"FAKE_MCP_TTL_MS": ttls})
+    try:
+        for _ in range(2):
+            assert len(mcp.list_tools()) == 9
+            assert mcp.list_resources() == [{"uri": "mem://notes", "name": "notes"}]
+            assert mcp.read_resource("mem://notes")[0]["text"] == "remember the milk"
+    finally:
+        mcp.close()
+    sent = [len(params_of(mcp_log, m)) for m in ("tools/list", "resources/list", "resources/read")]
+    assert sent == requests
+
+
 def test_agents_call_mcp_tools_through_the_kernel(mcp_log):
     seen: list = []
     kernel = Kernel()
@@ -324,6 +344,8 @@ class McpHttpServer:
         #: Refuse every POST, like a server that only speaks 2024-11-05's HTTP+SSE.
         self.sse_transport_only = False
         self.header_name = "Region"
+        #: The ttlMs a tools/list result carries, if any.
+        self.ttl_ms: int | None = None
         self.sessions: set[str] = set()
         self.minted = 0
         #: Legacy streams that can be resumed: Last-Event-ID -> request id.
@@ -506,7 +528,10 @@ class _McpHandler(BaseHTTPRequestHandler):
     def _result(self, message) -> dict:
         params = message.get("params") or {}
         if message["method"] == "tools/list":
-            return {"tools": self.fake.tools()}
+            listing = {"tools": self.fake.tools()}
+            if self.fake.ttl_ms is not None:
+                listing.update(ttlMs=self.fake.ttl_ms, cacheScope="private")
+            return listing
         arguments = params.get("arguments") or {}
         if params.get("name") == "echo":
             return _text(arguments["text"])
@@ -573,6 +598,120 @@ def test_http_refreshes_the_tools_after_a_header_mismatch(mcp_http):
         mcp.close()
     calls = [headers for headers, _ in mcp_http.posts("tools/call")]
     assert [("mcp-param-region" in h, "mcp-param-zone" in h) for h in calls] == [(True, False), (False, True)]
+    assert len(mcp_http.posts("tools/list")) == 2
+
+
+@pytest.mark.parametrize("refreshed_ttl, listings", [(60_000, 2), (None, 3)])
+def test_http_reuses_a_fresh_tool_list_until_a_header_mismatch(mcp_http, refreshed_ttl, listings):
+    mcp_http.ttl_ms = 60_000
+    mcp = McpIntegration(url=mcp_http.url)
+    try:
+        mcp.list_tools()[0]["name"] = "renamed"  # callers get their own copy
+        assert mcp.list_tools()[0]["name"] == "echo"
+        mcp_http.header_name, mcp_http.ttl_ms = "Zone", refreshed_ttl  # the tool changed within the ttl
+        assert mcp.call_tool("lookup", {"region": "eu"}).text == "looked up eu"
+        lookup = mcp.list_tools()[1]
+    finally:
+        mcp.close()
+    # The refresh replaced the cached list, even when the new one may not be kept.
+    assert lookup["inputSchema"]["properties"]["region"]["x-mcp-header"] == "Zone"
+    assert len(mcp_http.posts("tools/list")) == listings
+
+
+@pytest.mark.parametrize("refreshed_ttl", [0, 60_000])
+def test_http_refresh_waits_for_an_inflight_tool_list(mcp_http, refreshed_ttl, monkeypatch, request):
+    mcp_http.ttl_ms = 60_000
+    mcp = McpIntegration(url=mcp_http.url)
+    request.addfinalizer(mcp.close)
+    old_returned = threading.Event()
+    release_old = threading.Event()
+    refresh_started = threading.Event()
+    refresh_requested = threading.Event()
+    errors = []
+    threads = []
+    try:
+        mcp.list_tools()
+        with mcp._lock:
+            mcp._session.listings.clear()
+
+        send_request = mcp._request
+        load_tools = mcp._load_tools
+
+        def delayed_request(method, params, operation):
+            if method == "tools/list" and operation == "call_tool":
+                refresh_requested.set()
+            result = send_request(method, params, operation)
+            if method == "tools/list" and operation == "list_tools":
+                old_returned.set()
+                if not release_old.wait(5):
+                    raise TimeoutError("old listing was not released")
+            return result
+
+        def observe_refresh(operation, *, fresh=False):
+            if fresh:
+                refresh_started.set()
+            return load_tools(operation, fresh=fresh)
+
+        def run(fn):
+            try:
+                fn()
+            except BaseException as exc:
+                errors.append(exc)
+
+        monkeypatch.setattr(mcp, "_request", delayed_request)
+        monkeypatch.setattr(mcp, "_load_tools", observe_refresh)
+        threads.append(threading.Thread(target=run, args=(mcp.list_tools,)))
+        threads[-1].start()
+        assert old_returned.wait(5)
+        mcp_http.header_name, mcp_http.ttl_ms = "Zone", refreshed_ttl
+        threads.append(threading.Thread(
+            target=run, args=(lambda: mcp.call_tool("lookup", {"region": "eu"}),)
+        ))
+        threads[-1].start()
+        assert refresh_started.wait(5)
+        assert not refresh_requested.wait(0.25)
+    finally:
+        release_old.set()
+        for thread in threads:
+            thread.join(timeout=5)
+
+    assert not any(thread.is_alive() for thread in threads)
+    assert errors == []
+    assert refresh_requested.is_set()
+    with mcp._lock:
+        listing = mcp._session.listings.get("tools/list")
+        headers = mcp._session.tool_headers["lookup"]
+    assert (listing is None) == (refreshed_ttl == 0)
+    if listing is not None:
+        assert listing[1][1]["inputSchema"]["properties"]["region"]["x-mcp-header"] == "Zone"
+    assert "Zone" in headers
+    assert mcp.list_tools()[1]["inputSchema"]["properties"]["region"]["x-mcp-header"] == "Zone"
+    assert len(mcp_http.posts("tools/list")) == (4 if refreshed_ttl == 0 else 3)
+
+
+@pytest.mark.parametrize(
+    "ttl_ms, options, modern",
+    [
+        (1, {}, True),  # stale by the second listing
+        (60_000, {"cache": False}, True),
+        (60_000, {}, False),  # ttlMs is not part of the older revisions
+    ],
+)
+def test_http_lists_again_unless_the_last_list_is_fresh(mcp_http, ttl_ms, options, modern):
+    mcp_http.ttl_ms = ttl_ms
+    if not modern:
+        mcp_http.modern_versions = []
+    mcp = McpIntegration(url=mcp_http.url, **options)
+    try:
+        mcp.list_tools()
+        listed = time.monotonic()
+        # Wait out the 1 ms ttl on the clock the cache reads, which can tick
+        # as coarsely as every 15.6 ms (Windows before Python 3.13).
+        while time.monotonic() <= listed + 0.001:
+            time.sleep(0.001)
+        mcp.list_tools()
+    finally:
+        mcp.close()
     assert len(mcp_http.posts("tools/list")) == 2
 
 

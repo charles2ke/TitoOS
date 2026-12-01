@@ -4,7 +4,7 @@ An A2A agent is a service another team runs, built with any framework, that
 publishes an *agent card* describing itself and accepts messages over HTTP.
 :class:`A2AIntegration` holds a fixed address book of such agents — the
 operator names each peer and its URL — and lets kernel agents message them,
-follow the tasks they start, and cancel them.
+follow, list and cancel the tasks they start.
 
 It speaks the JSON-RPC binding of A2A 1.0 and of A2A 0.3, picking whichever
 the peer's card advertises (1.0 first). gRPC and HTTP+JSON bindings, streaming
@@ -23,6 +23,7 @@ import time
 import urllib.parse
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Any, Callable, Mapping, NamedTuple, Sequence
 
@@ -51,7 +52,8 @@ A2A_PROTOCOL_VERSIONS: tuple[str, ...] = ("1.0", "0.3")
 AGENT_CARD_PATH = "/.well-known/agent-card.json"
 
 _METHODS = {
-    "1.0": {"send": "SendMessage", "get": "GetTask", "cancel": "CancelTask"},
+    "1.0": {"send": "SendMessage", "get": "GetTask", "cancel": "CancelTask", "list": "ListTasks"},
+    # 0.3 lists tasks only over gRPC and HTTP+JSON, so its JSON-RPC has no "list".
     "0.3": {"send": "message/send", "get": "tasks/get", "cancel": "tasks/cancel"},
 }
 _ERROR_NAMES = {
@@ -86,6 +88,10 @@ _STATE_NUMBERS = {
 TERMINAL_STATES = frozenset({"completed", "failed", "canceled", "rejected"})
 #: States in which a task is still running, so worth polling.
 _ACTIVE_STATES = frozenset({"submitted", "working"})
+#: States ListTasks can filter on, in TaskState order.
+_LISTABLE_STATES = tuple(state for number, state in sorted(_STATE_NUMBERS.items()) if number)
+#: ListTasks accepts page sizes in this range.
+_MAX_PAGE_SIZE = 100
 _POLL_START = 0.25
 _POLL_MAX = 2.0
 _PART_CONTENT = ("text", "raw", "url", "data")
@@ -100,6 +106,16 @@ def _state(value: Any) -> str:
         return "unknown"
     state = value.strip().lower().replace("-", "_").removeprefix("task_state_")
     return "canceled" if state == "cancelled" else state
+
+
+def _count(value: Any) -> int | None:
+    """A ListTasks size, or ``None`` if malformed. proto3 JSON leaves out
+    zeros, so a missing size is ``0``."""
+    if value is None:
+        return 0
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
 
 
 def _family(version: Any) -> str | None:
@@ -209,6 +225,33 @@ class A2AResult:
             "context_id": self.context_id,
             "text": self.text,
             "parts": copy.deepcopy(list(self.parts)),
+        }
+
+
+@dataclass(frozen=True)
+class A2ATaskList:
+    """One page of a peer's tasks, most recently updated first.
+
+    Each task is an :class:`A2AResult`. :attr:`next_page_token` is ``None``
+    on the last page; otherwise pass it back as ``page_token=`` for the next.
+    :attr:`total_size` counts the matching tasks across all pages.
+    """
+
+    peer: str
+    tasks: tuple[A2AResult, ...]
+    next_page_token: str | None
+    page_size: int
+    total_size: int
+    #: The response exactly as the peer sent it.
+    raw: dict[str, Any] = field(repr=False)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "peer": self.peer,
+            "tasks": [task.to_dict() for task in self.tasks],
+            "next_page_token": self.next_page_token,
+            "page_size": self.page_size,
+            "total_size": self.total_size,
         }
 
 
@@ -518,6 +561,103 @@ class A2AClient:
         deadline = time.monotonic() + self.timeout
         return self._result(self._rpc("cancel", {"id": task_id}, deadline, operation), operation)
 
+    def list_tasks(
+        self,
+        operation: str,
+        *,
+        context_id: str | None = None,
+        state: str | None = None,
+        page_size: int | None = None,
+        page_token: str | None = None,
+        history_length: int | None = None,
+        updated_after: datetime | str | None = None,
+        include_artifacts: bool = False,
+    ) -> A2ATaskList:
+        params: dict[str, Any] = {}
+        for key, argument, value in (
+            ("contextId", "context_id", context_id),
+            ("pageToken", "page_token", page_token),
+        ):
+            if value is not None:
+                if not isinstance(value, str) or not value:
+                    raise self._fail(f"{argument} must be a non-empty string", operation)
+                params[key] = value
+        if state is not None:
+            name = _state(state)
+            if name not in _LISTABLE_STATES:
+                raise self._fail(
+                    f"unknown task state {state!r}; choose one of {', '.join(_LISTABLE_STATES)}",
+                    operation,
+                )
+            params["status"] = f"TASK_STATE_{name.upper()}"
+        if page_size is not None:
+            if isinstance(page_size, bool) or not isinstance(page_size, int) or not (
+                1 <= page_size <= _MAX_PAGE_SIZE
+            ):
+                raise self._fail(
+                    f"page_size must be an integer from 1 to {_MAX_PAGE_SIZE}", operation
+                )
+            params["pageSize"] = page_size
+        if history_length is not None:
+            params["historyLength"] = self._history_length(history_length, operation)
+        if updated_after is not None:
+            params["statusTimestampAfter"] = self._timestamp(updated_after, operation)
+        if not isinstance(include_artifacts, bool):
+            raise self._fail("include_artifacts must be True or False", operation)
+        if include_artifacts:
+            params["includeArtifacts"] = True
+        deadline = time.monotonic() + self.timeout
+        if self.route(operation).version != "1.0":
+            raise self._fail(
+                f"A2A peer {self.peer_name!r} speaks A2A 0.3, whose JSON-RPC binding "
+                "cannot list tasks; follow each task with get_task instead",
+                operation,
+            )
+        payload = self._rpc("list", params, deadline, operation)
+        if isinstance(payload, dict):
+            # proto3 JSON leaves out empty fields: no tasks, no next page, zero sizes.
+            tasks = payload.get("tasks", [])
+            token = payload.get("nextPageToken", "")
+            page_size, total_size = _count(payload.get("pageSize")), _count(payload.get("totalSize"))
+            if (
+                isinstance(tasks, list)
+                and all(isinstance(task, dict) for task in tasks)
+                and isinstance(token, str)
+                and page_size is not None
+                and total_size is not None
+            ):
+                return A2ATaskList(
+                    peer=self.peer_name,
+                    tasks=tuple(self._build("task", task) for task in tasks),
+                    next_page_token=token or None,
+                    page_size=page_size,
+                    total_size=total_size,
+                    raw=payload,
+                )
+        raise self._fail(f"A2A peer {self.peer_name!r} returned a malformed task list", operation)
+
+    def _timestamp(self, value: Any, operation: str) -> str:
+        """``value`` as the UTC timestamp ListTasks expects."""
+        moment = value
+        if isinstance(value, str):
+            try:
+                moment = datetime.fromisoformat(value.strip())
+            except ValueError:
+                moment = None
+        if not isinstance(moment, datetime):
+            raise self._fail(
+                f"updated_after must be a datetime or an ISO 8601 timestamp, not {value!r}",
+                operation,
+            )
+        if moment.utcoffset() is None:
+            raise self._fail(
+                "updated_after needs a time zone, e.g. 2026-01-31T09:00:00Z or "
+                "datetime.now(timezone.utc)",
+                operation,
+            )
+        moment = moment.astimezone(timezone.utc).replace(tzinfo=None)
+        return moment.isoformat(timespec="microseconds" if moment.microsecond else "seconds") + "Z"
+
     def _history_length(self, value: Any, operation: str) -> int:
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise self._fail("history_length must be a non-negative integer", operation)
@@ -559,6 +699,9 @@ class A2AClient:
             raise self._fail(
                 f"A2A peer {self.peer_name!r} returned neither a task nor a message", operation
             )
+        return self._build(kind, body)
+
+    def _build(self, kind: str, body: dict[str, Any]) -> A2AResult:
         if kind == "message":
             parts = _message_parts(body)
             state = None
@@ -612,7 +755,12 @@ class A2AClient:
             name = _ERROR_NAMES.get(code) if code is not None else None
             hint = ""
             if code in (-32601, -32009) and route.guessed:
-                hint = "; if the agent speaks A2A 0.3, pass A2APeer(protocol_version='0.3')"
+                hint = (
+                    "; the agent may not support listing, or may speak A2A 0.3, "
+                    "which cannot list tasks over JSON-RPC"
+                    if method_key == "list"
+                    else "; if the agent speaks A2A 0.3, pass A2APeer(protocol_version='0.3')"
+                )
             raise JsonRpcError(
                 f"A2A peer {self.peer_name!r} refused {method}: "
                 f"{name + ': ' if name else ''}{text} (code {code}){hint}",
@@ -731,12 +879,20 @@ class A2AIntegration(Integration):
     and :meth:`get_task` follows it up. A task that wants more input (state
     ``input_required``) continues with another :meth:`send_message` carrying
     its ``task_id``; sending ``context_id`` too keeps a conversation going.
+    :meth:`list_tasks` pages through a peer's tasks (A2A 1.0 peers only).
     A peer that refuses a request raises :class:`~titoos.integrations.jsonrpc.JsonRpcError`
     with A2A's error ``code``.
     """
 
     name = "a2a"
-    operations = ("send_message", "get_task", "cancel_task", "agent_card", "describe")
+    operations = (
+        "send_message",
+        "get_task",
+        "list_tasks",
+        "cancel_task",
+        "agent_card",
+        "describe",
+    )
 
     def __init__(
         self,
@@ -796,6 +952,36 @@ class A2AIntegration(Integration):
         """The current state of a task ``peer`` is running."""
         return self._client(peer, "get_task").get_task(
             "get_task", task_id, history_length=history_length
+        )
+
+    def list_tasks(
+        self,
+        peer: str,
+        *,
+        context_id: str | None = None,
+        state: str | None = None,
+        page_size: int | None = None,
+        page_token: str | None = None,
+        history_length: int | None = None,
+        updated_after: datetime | str | None = None,
+        include_artifacts: bool = False,
+    ) -> A2ATaskList:
+        """One page of the tasks ``peer`` shows this client, newest first.
+
+        Filter by ``context_id``, ``state`` (e.g. ``"working"``) or
+        ``updated_after`` (a time-zone-aware ``datetime`` or ISO 8601 string).
+        ``page_size`` is 1-100 (the peer's default is 50). Artifacts are left
+        out unless ``include_artifacts`` is true.
+        """
+        return self._client(peer, "list_tasks").list_tasks(
+            "list_tasks",
+            context_id=context_id,
+            state=state,
+            page_size=page_size,
+            page_token=page_token,
+            history_length=history_length,
+            updated_after=updated_after,
+            include_artifacts=include_artifacts,
         )
 
     def cancel_task(self, peer: str, task_id: str) -> A2AResult:

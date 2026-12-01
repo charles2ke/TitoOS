@@ -133,6 +133,38 @@ def test_async_backend_messaging_matches_serial():
     assert seen == ["pong"]
 
 
+def test_async_mail_arrives_in_registration_order_despite_completion_order():
+    kernel = Kernel(backend=AsyncBackend())
+    seen = []
+
+    class Sender(Agent):
+        def __init__(self, name, delay):
+            super().__init__(name)
+            self.delay = delay
+
+        async def step(self, ctx):
+            await asyncio.sleep(self.delay)
+            ctx.send("sink", self.name)
+            ctx.exit()
+
+    class Sink(Agent):
+        async def step(self, ctx):
+            if not ctx.inbox:
+                ctx.wait()
+                return
+            seen.extend(m.payload for m in ctx.inbox)
+            ctx.exit()
+
+    kernel.register(Sender("slow", 0.05))
+    kernel.register(Sender("fast", 0.0))
+    kernel.register(Sink("sink"))
+
+    with kernel:
+        kernel.run(max_ticks=5)
+
+    assert seen == ["slow", "fast"]
+
+
 def test_async_failure_is_isolated():
     kernel = Kernel(backend=AsyncBackend())
 

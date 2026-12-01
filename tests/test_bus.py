@@ -43,6 +43,20 @@ def test_broadcast_skips_sender():
     assert [m.payload for m in bus.receive("c")] == ["hello"]
 
 
+def test_deliver_accepts_messages():
+    bus = MessageBus()
+    bus.register("a")
+    bus.register("b")
+
+    bus.deliver([
+        Message(sender="a", to="b", payload="direct"),
+        Message(sender="a", to=BROADCAST, payload="broadcast"),
+        Message(sender="a", to="missing", payload="dropped"),
+    ])
+
+    assert [m.payload for m in bus.receive("b")] == ["direct", "broadcast"]
+
+
 def test_metadata_is_carried_along():
     bus = MessageBus()
     bus.register("b")

@@ -12,7 +12,7 @@ from typing import Callable, Iterator, Sequence
 
 from .agent import Agent, AgentState, Context, FunctionAgent, RestartPolicy
 from .backends import AsyncBackend, ExecutionBackend, SerialBackend, ThreadBackend
-from .bus import MessageBus
+from .bus import MessageBus, _Outbox
 from .integrations import Integration, IntegrationRegistry
 from .message import Message
 from .persistence import AgentFactory, AgentRecord, FinishedAgent, Snapshot
@@ -73,9 +73,10 @@ class Kernel:
     calling thread. With ``max_workers > 1`` the agents of a tick run
     concurrently in a thread pool, which is useful when agents spend their
     time on I/O such as model or tool calls. Ticks stay as barriers: every
-    agent of a tick finishes before the next tick begins, so messages sent
-    during a tick are always delivered in the following one regardless of the
-    worker count.
+    agent of a tick finishes before the next tick begins, and the messages
+    sent during a tick are delivered at that barrier, sender by sender in
+    registration order — so they arrive in the following tick, in the same
+    order, regardless of the worker count.
 
     The kernel can be used as a context manager to shut the pool down::
 
@@ -105,6 +106,9 @@ class Kernel:
         #: the workers are done.
         self.shutdown_thread: threading.Thread | None = None
         self._lock = threading.RLock()
+        #: The outbox of each agent scheduled in the tick being run, by name;
+        #: ``None`` between ticks.
+        self._outboxes: dict[str, _Outbox] | None = None
 
     @property
     def tick(self) -> int:
@@ -232,9 +236,16 @@ class Kernel:
                 return False
         return not self.bus.any_pending([agent.name for agent in live])
 
+    def _context(self, agent: Agent, tick: int, inbox: list[Message]) -> Context:
+        ctx = Context(kernel=self, agent=agent, tick=tick, inbox=inbox)
+        outboxes = self._outboxes
+        if outboxes is not None:
+            ctx._outbox = outboxes.get(agent.name)
+        return ctx
+
     def _run_agent(self, agent: Agent, tick: int, inbox: list[Message]) -> bool:
         """Run a single agent for one tick. Returns ``True`` if it succeeded."""
-        ctx = Context(kernel=self, agent=agent, tick=tick, inbox=inbox)
+        ctx = self._context(agent, tick, inbox)
         agent.state = AgentState.RUNNING
         try:
             agent.step(ctx)
@@ -246,7 +257,7 @@ class Kernel:
 
     async def _run_agent_async(self, agent: Agent, tick: int, inbox: list[Message]) -> bool:
         """Await one tick of ``agent``, which may define a sync or async step."""
-        ctx = Context(kernel=self, agent=agent, tick=tick, inbox=inbox)
+        ctx = self._context(agent, tick, inbox)
         agent.state = AgentState.RUNNING
         try:
             result = agent.step(ctx)
@@ -268,9 +279,10 @@ class Kernel:
         """Run one scheduling tick and return what happened.
 
         Mailboxes are drained before any agent runs, so a message sent during
-        a tick is always delivered on the following one. The report lists
-        agents in registration order, not completion order, so results stay
-        deterministic regardless of the worker count.
+        a tick is always delivered on the following one. Delivery happens at
+        the end of the tick in registration order of the senders, and the
+        report lists agents in registration order too, not completion order,
+        so results stay deterministic regardless of the worker count.
 
         Waiting agents are skipped unless a message was pending for them at
         the tick boundary, in which case they wake and run with it.
@@ -296,7 +308,19 @@ class Kernel:
             scheduled.append(agent)
             inboxes.append(inbox)
 
-        outcomes = self.backend.run_tick(self, scheduled, inboxes, tick)
+        outboxes = {agent.name: _Outbox() for agent in scheduled}
+        self._outboxes = outboxes
+        try:
+            outcomes = self.backend.run_tick(self, scheduled, inboxes, tick)
+        finally:
+            self._outboxes = None
+            # Deliver what the tick sent only now, sender by sender in
+            # registration order, so every mailbox gets the same order however
+            # the workers interleaved. Delivering before supervision keeps a
+            # CHILD_FAILED notice behind the mail its parent got this tick.
+            sent = [message for agent in scheduled for message in outboxes[agent.name].close()]
+            if sent:
+                self.bus.deliver(sent)
 
         # Supervision runs at the barrier, in registration order, so restarts
         # and escalation messages do not depend on worker timing. Restarts are

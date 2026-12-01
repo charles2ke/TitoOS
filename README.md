@@ -28,7 +28,7 @@ things a multi-agent system otherwise has to reinvent:
 - **A dashboard.** A browser GUI to watch agents, mailboxes and ticks, and to
   step, run and message the kernel by hand.
 
-Requires Python 3.10+ and nothing else; the test extra pulls in `pytest`, and
+Requires Python 3.11+ and nothing else; the test extra pulls in `pytest`, and
 the CUDA backend uses PyTorch or CuPy only if you install one.
 
 ## Contents
@@ -172,15 +172,23 @@ Threading does not change results. The scheduler guarantees:
 - **Wake-ups are deterministic.** A waiting agent runs on a tick if and only if
   its mailbox was non-empty at that tick's boundary, never depending on which
   worker happened to run first.
+- **Mail order is deterministic.** What agents send with `ctx.send` and
+  `ctx.broadcast` is held until every agent of the tick has finished, then
+  delivered sender by sender in registration order, each sender's messages in
+  the order it sent them. A broadcast goes to every other agent registered at
+  that point, including one spawned during the same tick.
 - **Reports are deterministic.** `TickReport.ran` and `.failed` list agents in
   registration order, not completion order.
 - **Failures stay isolated.** An agent raising in a worker thread is marked
   `FAILED` and recorded in `kernel.errors` like in serial mode.
 
-Known limitation: an agent spawned mid-tick registers its mailbox immediately,
-so whether a `ctx.broadcast()` made during that same tick reaches it depends on
-worker timing. Spawn and broadcast in the same tick are therefore not yet
-deterministic; sequence them across ticks if it matters.
+Known limitation: `ctx.send` checks that its recipient exists when it is
+called, so a message to an agent that *another* agent spawns during the same
+tick only succeeds if the spawn happened first, which across worker threads
+depends on timing. Have the spawning agent send it, or send on the next tick.
+A message posted straight to `kernel.bus` from inside `step()` bypasses this:
+it lands ahead of the tick's `ctx.send` mail, in whatever order the workers
+posted it.
 
 `MessageBus` is thread-safe, and `ctx.send`, `ctx.broadcast`, and `ctx.spawn`
 may all be called from worker threads. Agents that share their own mutable
@@ -385,7 +393,7 @@ kernel.run()
 | `ShellIntegration` | `run`, `describe` |
 | `ClockIntegration` | `now`, `timestamp`, `monotonic`, `sleep`, `describe` |
 | `McpIntegration` | `list_tools`, `call_tool`, `list_resources`, `list_resource_templates`, `read_resource`, `list_prompts`, `get_prompt`, `server_info`, `describe` |
-| `A2AIntegration` | `send_message`, `get_task`, `cancel_task`, `agent_card`, `describe` |
+| `A2AIntegration` | `send_message`, `get_task`, `list_tasks`, `cancel_task`, `agent_card`, `describe` |
 
 An integration call happens inside the running `step()`, so it is covered by
 the tick barrier like any other work: results only reach other agents through
@@ -477,6 +485,15 @@ def researcher(ctx):
   exits is started again on the next call. A request that was in flight when
   it died raises rather than being retried, since a tool call may already have
   had its effect. `timeout` bounds each request and `max_bytes` each message.
+- **Caching.** A 2026-07-28 server says how long each list of tools,
+  resources, resource templates or prompts stays fresh (`ttlMs`), and titoos
+  reuses the list for that long on the same connection, so agents can call
+  `list_tools` every tick without a round trip each time. A list is fetched
+  every time if any of its pages says `ttlMs: 0` (or gives none), and the tool
+  list is fetched again early if a tool call finds it out of date. The cache
+  belongs to one integration, with one set of credentials, so either
+  `cacheScope` allows it. `read_resource` always asks the server;
+  `cache=False` makes the lists do the same.
 - **What titoos does not do.** It declares no client capabilities, so it
   answers a server's `ping` and refuses anything else a server asks of it —
   sampling, elicitation, roots. Over HTTP, a 2026-07-28 server's tools whose
@@ -530,6 +547,14 @@ def clerk(ctx):
   up. A failed task is an answer (`state == "failed"`); a peer that refuses a
   request raises `JsonRpcError` with A2A's error `code`, such as `-32001` for
   `TaskNotFoundError`.
+- **Listing tasks.** `list_tasks` returns an `A2ATaskList`: one page of the
+  tasks a peer lets you see, most recently updated first, as `A2AResult`s in
+  `tasks`, with `total_size` and `next_page_token` (`None` on the last page;
+  otherwise pass it back as `page_token=`). Filter with `context_id=`,
+  `state=` (such as `"working"`) and `updated_after=` (a time-zone-aware
+  `datetime` or ISO 8601 string); `page_size=` is 1 to 100. Artifacts are left
+  out unless `include_artifacts=True`. Listing needs an A2A 1.0 peer: 0.3's
+  JSON-RPC binding has no such method.
 
 ### Writing your own
 
@@ -741,6 +766,7 @@ Things to know:
 | The first call to a stdio MCP server takes `timeout` seconds | The server ignored the 2026-07-28 `server/discover` probe instead of answering it with an error, so titoos waited it out before falling back to `initialize`. Pin the revision it speaks, e.g. `McpIntegration(..., protocol_version="2025-11-25")`. |
 | `MCP server 'x' rejected initialize with HTTP 404` (or `405`) | `url=` is not a Streamable HTTP endpoint — often the server only speaks the deprecated HTTP+SSE transport, which titoos does not support. Point `url=` at its Streamable HTTP endpoint (commonly `/mcp`), or run it with `command=`. |
 | `tool 'x' was excluded: ...` | The server annotated that tool's arguments with an invalid `x-mcp-header`, so the tool is left out of `list_tools`; the reason names the problem in the server's schema. |
+| `list_tools` misses a tool the server just added | The server's `ttlMs` said the previous list was still fresh, so titoos reused it. It is fetched again once that time passes; pass `McpIntegration(..., cache=False)` to ask every time. |
 | `... redirect to ... not followed` / `redirects are not followed` | MCP and A2A never follow redirects, so credentials cannot leak to another server. Configure the final URL. |
 | `the agent card only offers ... at another origin (...)` | The peer's card points requests at another host, and titoos will not send the peer's `headers` there on the card's say-so. If you trust that host, pass it as `A2APeer(url, endpoint=...)`. |
 | `... if the agent speaks A2A 0.3, pass A2APeer(protocol_version='0.3')` | With `endpoint=` there is no card to read the version from, so titoos assumed A2A 1.0 and the peer refused it. Add `protocol_version="0.3"` for a 0.3 agent. |
