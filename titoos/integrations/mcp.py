@@ -1052,6 +1052,10 @@ class McpIntegration(Integration):
             self.url = check_url(url, "url")
             self.headers = check_headers(headers)
         self._lock = threading.RLock()
+        self._list_locks = {
+            method: threading.Lock()
+            for method in ("tools/list", "resources/list", "resources/templates/list", "prompts/list")
+        }
         self._session: _Session | None = None
         self._ids = itertools.count(1)
 
@@ -1187,6 +1191,12 @@ class McpIntegration(Integration):
     ) -> tuple[list[dict[str, Any]], _Session]:
         """Every page of ``method``'s ``key`` list. Unless ``fresh``, the last
         listing is reused while every page of it is within its ``ttlMs``."""
+        with self._list_locks[method]:
+            return self._list_locked(method, key, operation, fresh=fresh)
+
+    def _list_locked(
+        self, method: str, key: str, operation: str, *, fresh: bool = False
+    ) -> tuple[list[dict[str, Any]], _Session]:
         if self.cache and not fresh:
             session = self._connect(operation)
             with self._lock:
@@ -1225,7 +1235,11 @@ class McpIntegration(Integration):
         raise self._fail(f"{method} returned more than {_MAX_PAGES} pages", operation)
 
     def _load_tools(self, operation: str, *, fresh: bool = False) -> dict[str, dict[str, Any]]:
-        listed, session = self._list("tools/list", "tools", operation, fresh=fresh)
+        with self._list_locks["tools/list"]:
+            return self._load_tools_locked(operation, fresh=fresh)
+
+    def _load_tools_locked(self, operation: str, *, fresh: bool = False) -> dict[str, dict[str, Any]]:
+        listed, session = self._list_locked("tools/list", "tools", operation, fresh=fresh)
         # Only HTTP mirrors arguments into headers, so only HTTP clients
         # must screen the annotations (stdio may ignore them).
         screen = session.era == "modern" and self.transport == "http"

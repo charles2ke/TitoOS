@@ -618,6 +618,77 @@ def test_http_reuses_a_fresh_tool_list_until_a_header_mismatch(mcp_http, refresh
     assert len(mcp_http.posts("tools/list")) == listings
 
 
+@pytest.mark.parametrize("refreshed_ttl", [0, 60_000])
+def test_http_refresh_waits_for_an_inflight_tool_list(mcp_http, refreshed_ttl, monkeypatch, request):
+    mcp_http.ttl_ms = 60_000
+    mcp = McpIntegration(url=mcp_http.url)
+    request.addfinalizer(mcp.close)
+    old_returned = threading.Event()
+    release_old = threading.Event()
+    refresh_started = threading.Event()
+    refresh_requested = threading.Event()
+    errors = []
+    threads = []
+    try:
+        mcp.list_tools()
+        with mcp._lock:
+            mcp._session.listings.clear()
+
+        send_request = mcp._request
+        load_tools = mcp._load_tools
+
+        def delayed_request(method, params, operation):
+            if method == "tools/list" and operation == "call_tool":
+                refresh_requested.set()
+            result = send_request(method, params, operation)
+            if method == "tools/list" and operation == "list_tools":
+                old_returned.set()
+                if not release_old.wait(5):
+                    raise TimeoutError("old listing was not released")
+            return result
+
+        def observe_refresh(operation, *, fresh=False):
+            if fresh:
+                refresh_started.set()
+            return load_tools(operation, fresh=fresh)
+
+        def run(fn):
+            try:
+                fn()
+            except BaseException as exc:
+                errors.append(exc)
+
+        monkeypatch.setattr(mcp, "_request", delayed_request)
+        monkeypatch.setattr(mcp, "_load_tools", observe_refresh)
+        threads.append(threading.Thread(target=run, args=(mcp.list_tools,)))
+        threads[-1].start()
+        assert old_returned.wait(5)
+        mcp_http.header_name, mcp_http.ttl_ms = "Zone", refreshed_ttl
+        threads.append(threading.Thread(
+            target=run, args=(lambda: mcp.call_tool("lookup", {"region": "eu"}),)
+        ))
+        threads[-1].start()
+        assert refresh_started.wait(5)
+        assert not refresh_requested.wait(0.25)
+    finally:
+        release_old.set()
+        for thread in threads:
+            thread.join(timeout=5)
+
+    assert not any(thread.is_alive() for thread in threads)
+    assert errors == []
+    assert refresh_requested.is_set()
+    with mcp._lock:
+        listing = mcp._session.listings.get("tools/list")
+        headers = mcp._session.tool_headers["lookup"]
+    assert (listing is None) == (refreshed_ttl == 0)
+    if listing is not None:
+        assert listing[1][1]["inputSchema"]["properties"]["region"]["x-mcp-header"] == "Zone"
+    assert "Zone" in headers
+    assert mcp.list_tools()[1]["inputSchema"]["properties"]["region"]["x-mcp-header"] == "Zone"
+    assert len(mcp_http.posts("tools/list")) == (4 if refreshed_ttl == 0 else 3)
+
+
 @pytest.mark.parametrize(
     "ttl_ms, options, modern",
     [
