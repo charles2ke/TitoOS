@@ -925,6 +925,7 @@ import os, ssl
 from titoos.gui import ApiToken, KernelGUI, Role
 
 context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+context.minimum_version = ssl.TLSVersion.TLSv1_2
 context.load_cert_chain("cert.pem", "key.pem")
 
 gui = KernelGUI(
@@ -945,8 +946,11 @@ gui = KernelGUI(
   logged.
 - Serve HTTPS with `ssl_context`, or terminate TLS in front of the server, so
   tokens never cross a network in clear text; the server logs a warning
-  otherwise. Handshakes run on each connection's own thread, so a client that
-  stalls one does not hold up the others.
+  otherwise. Set `minimum_version` as above: some Python builds, Ubuntu's
+  among them, otherwise leave the oldest TLS version to OpenSSL's settings,
+  which can allow TLS 1.0. `python -m titoos.gui --certfile` sets it for you.
+  Handshakes run on each connection's own thread, so a client that stalls one
+  does not hold up the others.
 - The page asks for a token and keeps it in the tab's `sessionStorage` until
   you sign out or close the tab. Viewers see the dashboard with its controls
   disabled.

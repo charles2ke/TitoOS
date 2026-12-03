@@ -143,7 +143,8 @@ class KernelGUI:
     ``host`` other than a loopback address is refused unless ``insecure=True``
     says something in front of the server authenticates requests.
     ``ssl_context`` serves HTTPS; build one with
-    ``ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)`` and
+    ``ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)``, set its
+    ``minimum_version`` to ``ssl.TLSVersion.TLSv1_2`` and call
     ``load_cert_chain()``. ``checks`` maps names to callables that
     ``/readyz`` calls; one returning false or raising makes the server not
     ready. Keep them quick: they run on the probe's request thread.

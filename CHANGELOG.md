@@ -30,7 +30,8 @@ version is 0, a minor release may break compatibility, and says so here.
   custom `checks`, and `/api/whoami`. The page gains a sign-in form, a
   read-only view for viewers, the audit trail and the access policy.
 - `python -m titoos.gui`: tokens from `TITOOS_GUI_OPERATOR_TOKEN` and
-  `TITOOS_GUI_VIEWER_TOKEN`, `--generate-token`, `--certfile`/`--keyfile`,
+  `TITOOS_GUI_VIEWER_TOKEN`, `--generate-token`, `--certfile`/`--keyfile`
+  (HTTPS with TLS 1.2 or later, whatever Python's own default),
   `--audit-log` (keyed by `TITOOS_AUDIT_KEY`), `--allowed-host`, `--insecure`,
   and a clean stop on `SIGTERM`.
 - A `py.typed` marker, project URLs and classifiers, this changelog,

@@ -52,7 +52,7 @@ details. In short:
    need, with narrow allowlists.
 2. Keep a keyed audit trail, ship a copy off the host, and verify it on a
    schedule.
-3. Serve the dashboard with tokens and TLS. Use `insecure=True` only behind a
-   proxy that authenticates every request.
+3. Serve the dashboard with tokens and TLS 1.2 or later. Use `insecure=True`
+   only behind a proxy that authenticates every request.
 4. Sign snapshots. Use random keys of 32 bytes, kept outside source code.
 5. Keep TitoOS and Python up to date.

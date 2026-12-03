@@ -414,6 +414,7 @@ def certificate(tmp_path_factory):
 def test_https_with_a_stalled_client_connected(certificate):
     cert, key = certificate
     server_context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    server_context.minimum_version = ssl.TLSVersion.TLSv1_2
     server_context.load_cert_chain(cert, key)
     client = ssl.create_default_context(cafile=str(cert))
     client.verify_flags &= ~ssl.VERIFY_X509_STRICT  # a bare self-signed test certificate
@@ -431,6 +432,32 @@ def test_https_with_a_stalled_client_connected(certificate):
             origin = {"Origin": f"{scheme}://127.0.0.1:{gui.port}"}
             status, _, _ = request(gui, "POST", "/api/step", {}, headers=origin, context=client)
             assert status == expected
+
+
+def test_cli_https_needs_tls_1_2_whatever_python_defaults_to(certificate, monkeypatch):
+    cert, key = certificate
+    create = ssl.create_default_context
+
+    def floorless(*args, **kwargs):
+        # Like Ubuntu's Python, which leaves the floor to OpenSSL's settings.
+        context = create(*args, **kwargs)
+        context.minimum_version = ssl.TLSVersion.MINIMUM_SUPPORTED
+        return context
+
+    class Served(Exception):
+        pass
+
+    def fake_gui(*args, ssl_context=None, **kwargs):
+        raise Served(ssl_context)
+
+    for variable in TOKEN_VARIABLES:
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setattr(ssl, "create_default_context", floorless)
+    monkeypatch.setattr("titoos.gui.__main__.KernelGUI", fake_gui)
+    with pytest.raises(Served) as served:
+        gui_main(["--port", "0", "--certfile", str(cert), "--keyfile", str(key)])
+    (context,) = served.value.args
+    assert context.minimum_version == ssl.TLSVersion.TLSv1_2
 
 
 def test_cli_prints_a_usable_token(capsys):

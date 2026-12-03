@@ -161,6 +161,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     ssl_context = None
     if args.certfile:
         ssl_context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        # Some Python builds, Ubuntu's among them, leave the oldest TLS version
+        # to OpenSSL's settings, which can allow TLS 1.0.
+        ssl_context.minimum_version = ssl.TLSVersion.TLSv1_2
         ssl_context.load_cert_chain(args.certfile, args.keyfile)
 
     audit = None
