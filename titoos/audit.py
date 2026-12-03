@@ -417,7 +417,11 @@ def verify_audit_trail(
                         "or reordered"
                     )
                 raise AuditIntegrityError(reason, line=number)
-            if not hmac.compare_digest(_digest(secret, _canonical(record)), digest):
+            if (
+                len(digest) != 64
+                or any(c not in "0123456789abcdef" for c in digest)
+                or not hmac.compare_digest(_digest(secret, _canonical(record)), digest)
+            ):
                 raise AuditIntegrityError(
                     "hash mismatch: the event was modified"
                     + (" or the key is wrong" if secret is not None else ""),

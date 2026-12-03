@@ -183,6 +183,22 @@ def test_verification_names_the_first_tampered_line(tmp_path, tamper, line, reas
     assert caught.value.line == line
 
 
+@pytest.mark.parametrize("key", [None, KEY], ids=["unkeyed", "keyed"])
+@pytest.mark.parametrize("digest", ["é" * 64, "\ud800" * 64, "g" * 64, "a" * 63])
+def test_verification_rejects_malformed_hashes(tmp_path, key, digest):
+    path = tmp_path / "audit.jsonl"
+    write_trail(path, key=key)
+    lines = path.read_bytes().splitlines(keepends=True)
+    record = json.loads(lines[1])
+    record["hash"] = digest
+    lines[1] = json.dumps(record, sort_keys=True, separators=(",", ":")).encode() + b"\n"
+    path.write_bytes(b"".join(lines))
+
+    with pytest.raises(AuditIntegrityError, match="hash mismatch") as caught:
+        verify_audit_trail(path, key=key)
+    assert caught.value.line == 2
+
+
 @pytest.mark.parametrize(
     "rewrite",
     [
