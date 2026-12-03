@@ -261,6 +261,20 @@ def test_a_modified_snapshot_is_refused(tamper):
         Snapshot.from_dict(data, key=KEY)
 
 
+@pytest.mark.parametrize(
+    "value", ["é" * 64, "\ud800" * 64, "g" * 64, "a" * 63, "a" * 65, ""],
+    ids=["non-ascii", "surrogate", "non-hex", "short", "long", "empty"],
+)
+def test_a_malformed_signature_value_is_refused(value):
+    data = saved_kernel().to_dict(key=KEY)
+    data["signature"]["value"] = value
+
+    with pytest.raises(SnapshotIntegrityError, match="malformed"):
+        Snapshot.from_dict(data, key=KEY)
+    with pytest.raises(SnapshotIntegrityError, match="malformed"):
+        Snapshot.from_json(json.dumps(data), key=KEY)
+
+
 def test_a_snapshot_is_refused_under_the_wrong_key_or_unsigned():
     with pytest.raises(SnapshotIntegrityError, match="does not match"):
         Snapshot.from_json(saved_kernel().to_json(key=KEY), key=OTHER_KEY)

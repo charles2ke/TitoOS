@@ -165,6 +165,29 @@ def test_a_registry_describes_one_kernel_and_each_name_once():
         metrics.counter("titoos_ticks_total", "Again.")
 
 
+@pytest.mark.parametrize("suffix", ["_bucket", "_sum", "_count"])
+@pytest.mark.parametrize("kind", ["counter", "gauge", "histogram"])
+@pytest.mark.parametrize("histogram_first", [True, False])
+def test_histogram_sample_names_cannot_collide(suffix, kind, histogram_first):
+    metrics = Metrics()
+
+    def histogram():
+        metrics.histogram("latency", "Latency.")
+
+    def other():
+        if kind == "gauge":
+            metrics.gauge("latency" + suffix, "Other.", lambda: 1)
+        else:
+            getattr(metrics, kind)("latency" + suffix, "Other.")
+
+    first, second = (histogram, other) if histogram_first else (other, histogram)
+    first()
+    before = metrics.render()
+    with pytest.raises(ValueError, match="already registered"):
+        second()
+    assert metrics.render() == before
+
+
 class Sleeper(Agent):
     def step(self, ctx):
         ctx.wait()

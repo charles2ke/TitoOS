@@ -260,6 +260,8 @@ def _verify(data: Mapping[str, Any], key: SnapshotKey) -> None:
         not isinstance(signature, Mapping)
         or signature.get("alg") != SIGNATURE_ALGORITHM
         or not isinstance(signature.get("value"), str)
+        or len(signature["value"]) != 64
+        or any(c not in "0123456789abcdefABCDEF" for c in signature["value"])
     ):
         raise SnapshotIntegrityError(
             f"the snapshot signature is malformed or not {SIGNATURE_ALGORITHM}"

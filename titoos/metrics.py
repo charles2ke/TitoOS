@@ -233,6 +233,7 @@ class Metrics:
 
     def __init__(self) -> None:
         self._families: dict[str, _Family] = {}
+        self._names: set[str] = set()
         self._lock = threading.Lock()
         self._kernel_bound = False
 
@@ -288,10 +289,14 @@ class Metrics:
         return "\n".join(lines) + "\n" if lines else ""
 
     def _add(self, family: Any) -> Any:
+        names = {family.name}
+        if family.kind == "histogram":
+            names.update(family.name + suffix for suffix in ("_bucket", "_sum", "_count"))
         with self._lock:
-            if family.name in self._families:
+            if names & self._names:
                 raise ValueError(f"metric already registered: {family.name}")
             self._families[family.name] = family
+            self._names.update(names)
         return family
 
     def _callback_counter(
