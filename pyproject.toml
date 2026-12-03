@@ -10,7 +10,10 @@ requires-python = ">=3.11"
 dynamic = ["version"]
 license = "Apache-2.0"
 license-files = ["LICENSE"]
+keywords = ["agents", "multi-agent", "kernel", "scheduler", "mcp", "a2a", "audit"]
 classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.11",
@@ -18,7 +21,15 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
     "Programming Language :: Python :: 3.15",
+    "Topic :: Software Development :: Libraries :: Application Frameworks",
+    "Typing :: Typed",
 ]
+
+[project.urls]
+Homepage = "https://github.com/charles2ke/TitoOS"
+Changelog = "https://github.com/charles2ke/TitoOS/blob/main/CHANGELOG.md"
+Issues = "https://github.com/charles2ke/TitoOS/issues"
+Security = "https://github.com/charles2ke/TitoOS/security/policy"
 
 [project.optional-dependencies]
 test = ["pytest>=9"]
@@ -33,4 +44,5 @@ include = ["titoos*"]
 testpaths = ["tests"]
 
 [tool.setuptools.package-data]
+"titoos" = ["py.typed"]
 "titoos.gui" = ["static/*.html"]

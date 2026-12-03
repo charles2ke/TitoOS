@@ -113,6 +113,11 @@ class MessageBus:
         with self._lock:
             return len(self._mailboxes.get(name, ()))
 
+    def pending_total(self) -> int:
+        """Messages pending across every mailbox."""
+        with self._lock:
+            return sum(map(len, self._mailboxes.values()))
+
     def receive_many(self, names: Sequence[str]) -> list[list[Message]]:
         """Drain the mailboxes of ``names`` in one pass, in the same order.
 

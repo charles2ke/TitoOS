@@ -27,6 +27,9 @@ things a multi-agent system otherwise has to reinvent:
   barrier wait for the GPU, using PyTorch or CuPy when one is installed.
 - **A dashboard.** A browser GUI to watch agents, mailboxes and ticks, and to
   step, run and message the kernel by hand.
+- **Production controls.** A per-agent access policy over integrations, a
+  hash-chained audit trail, Prometheus metrics, signed snapshots, and dashboard
+  sign-in with roles, TLS and health probes.
 
 Requires Python 3.11+ and nothing else; the test extra pulls in `pytest`, and
 the CUDA backend uses PyTorch or CuPy only if you install one.
@@ -39,7 +42,8 @@ the CUDA backend uses PyTorch or CuPy only if you install one.
 - [Supervision](#supervision) · [Persistence](#persistence)
 - [Integrations](#integrations) · [MCP servers](#mcp-servers) · [A2A agents](#a2a-agents)
 - [Agent platforms](#agent-platforms) · [Remote A2A agents](#remote-a2a-agents)
-- [GUI](#gui)
+- [Access policy](#access-policy) · [Audit trail](#audit-trail) · [Metrics](#metrics)
+- [GUI](#gui) · [Running in production](#running-in-production)
 - [Troubleshooting](#troubleshooting)
 - [Layout](#layout) · [Tests](#tests) · [License](#license)
 
@@ -359,6 +363,36 @@ outcome, parent and saved data.
 
 Anything not returned by `save_state()` is not preserved — the default saves
 nothing.
+
+### Signed snapshots
+
+`restore()` brings back agent state and pending messages exactly as they were
+written, so a snapshot stored where others can write is input to be trusted.
+Sign it, and loading refuses one that was altered or signed with another key:
+
+```python
+key = os.environ["TITOOS_SNAPSHOT_KEY"]       # 16+ bytes, e.g. secrets.token_hex(32)
+
+kernel.snapshot().save("kernel.json", key=key, key_id="2026-01")
+...
+snapshot = Snapshot.load("kernel.json", key={"2026-01": key, "2025-07": old_key})
+restored = Kernel.restore(snapshot, {"Accumulator": Accumulator})
+```
+
+- The signature is HMAC-SHA256 over every other field and binds the `key_id`.
+  A mapping from key id to key, as above, keeps snapshots signed with a retired
+  key loadable while new ones use the current key.
+- A missing, malformed or mismatched signature raises `SnapshotIntegrityError`
+  (a `ValueError`). Without `key=`, any signature is ignored, as before.
+- `save()` is atomic: the data goes to a temporary file in the same directory,
+  is flushed to disk and renamed over the target, so a crash leaves the old
+  snapshot or the new one, never half of one. The file is readable by its
+  owner only.
+- `to_json()`/`from_json()` and `to_dict()`/`from_dict()` take the same
+  `key=`/`key_id=` arguments.
+- A signature shows who wrote a snapshot, not that it is the latest: an older,
+  validly signed snapshot still loads. Track which one is current if replaying
+  an old one matters.
 
 ## Integrations
 
@@ -693,12 +727,149 @@ task. Both survive snapshots. A task that fails, is rejected or canceled,
 needs authentication, or is still running after `timeout` raises
 `PlatformError`, and supervision takes it from there.
 
+## Access policy
+
+Installing an integration makes it reachable by every agent on the kernel. An
+`AccessPolicy` narrows that down per agent name, default-deny:
+
+```python
+from titoos import AccessPolicy, Kernel
+
+kernel = Kernel(policy=AccessPolicy({
+    "fetcher-*": ["http:get"],                  # one operation
+    "archivist": ["files"],                     # every operation of "files"
+    "*": ["clock:now", "clock:timestamp"],      # every agent
+}))
+```
+
+- Agent-name patterns and `integration:operation` permissions are shell-style
+  wildcards (`*`, `?`, `[seq]`) and case-sensitive. `"files"` is short for
+  `"files:*"`, and `"*"` grants everything.
+- Rules add up: an agent holds the permissions of every pattern its name
+  matches. Any other call raises `AccessDenied` before the integration is
+  reached. It is an `IntegrationError`, so code that already handles failed
+  calls handles it too, and supervision treats it like any other exception.
+- Agents created with `ctx.spawn()` are attenuated: a child may only do what
+  its own name allows *and* what every agent that spawned it, transitively,
+  allows. Otherwise an agent could escape the policy by spawning a child under
+  a trusted name. This lineage is kept in snapshots.
+- It covers `ctx.call()` and every call through a `ctx.integration()` handle.
+  Without a policy, the default, every agent may call every installed
+  integration, as before.
+
+The policy is a guardrail for well-behaved code (bugs, prompt-injected tool
+choices, a planner reaching for the wrong driver), not a sandbox for hostile
+Python: agents run in the kernel's process and can reach `ctx.kernel`. Code you
+do not trust belongs in another process, for example behind an
+[A2A adapter](#remote-a2a-agents).
+
+## Audit trail
+
+An `AuditLog` records who did what to the kernel, when, and with what outcome:
+
+```python
+from titoos import AuditLog, JsonLinesAuditSink, Kernel, LoggingAuditSink
+
+audit = AuditLog(
+    JsonLinesAuditSink("/var/log/titoos/audit.jsonl", key=os.environ["TITOOS_AUDIT_KEY"]),
+    LoggingAuditSink(),             # one JSON log record per event, e.g. for a SIEM
+)
+kernel = Kernel(audit=audit)
+...
+audit.close()                       # the kernel never closes it
+```
+
+| Action | Recorded when |
+| --- | --- |
+| `agent.registered` | An agent is registered; the actor is the agent that spawned it, or `operator`. |
+| `agent.failed`, `agent.done` | A step raised (with whether the agent was restarted), or an agent finished. |
+| `integration.call` | Any integration call, with outcome `ok`, `error` or `denied`. |
+| `kernel.restored` | `Kernel.restore()` rebuilt a kernel: one event, not one per agent. |
+| `gui.step`, `gui.run`, `gui.send`, `gui.snapshot` | Someone used the dashboard; the actor is their token's name, or `anonymous` without sign-in. |
+| `gui.auth_failed`, `gui.forbidden` | A request to the dashboard carried a wrong token, or one without the role it needed. |
+
+- **No user data.** Events never carry message payloads, call arguments,
+  results or exception messages; an error is recorded by its type name.
+- **Tamper-evident.** `JsonLinesAuditSink` chains each line to the one before
+  with SHA-256, or with HMAC-SHA256 under `key` (16+ bytes), so that nobody
+  without the key can rewrite the whole chain. `verify_audit_trail(path,
+  key=key)` raises `AuditIntegrityError` naming the first line that was
+  edited, removed, inserted or reordered, including a line rewritten into
+  equivalent JSON (a repeated key, an escape, a space) that other tools could
+  read differently. A chain cannot show lines cut off its end; also ship
+  events elsewhere (`LoggingAuditSink`) if that matters.
+- **Never in the way.** Recording never raises into the kernel. A failing sink
+  is counted in `audit.sink_errors`, logged when it starts failing and when it
+  recovers, and makes `audit.healthy` false, which fails the dashboard's
+  `/readyz`.
+- **Files.** A new trail is created readable by its owner only. An existing
+  one is continued from its last line, and refused if that is not a complete
+  record. One writer per file. `fsync=True` makes each event durable before
+  `record()` returns, at the cost of a disk flush per event.
+- **Rotation.** Either copy and truncate in place (logrotate's
+  `copytruncate`), and the chain carries on into the emptied file; or close the
+  log, move the file and open a new `AuditLog`, which starts a new chain. A
+  copy-truncated file verifies from where its predecessor ended:
+
+  ```python
+  previous = verify_audit_trail("audit.jsonl.1", key=key)
+  verify_audit_trail("audit.jsonl", key=key, start=previous.last_hash)
+  ```
+
+  The chain only carries on while the same sink keeps the file open. A sink
+  opened on an empty file, for example when the service restarts after a
+  rotation and before its next event, starts a new chain, which verifies
+  without `start=`.
+
+- `audit.recent()` keeps the last 1000 events (`keep=`) in memory; it is what
+  the dashboard shows. Subclass `AuditSink` to send events elsewhere.
+
+Every integration call is an event, so a chatty agent makes a large trail;
+budget storage for it.
+
+## Metrics
+
+Give the kernel a `Metrics` registry and it keeps Prometheus series, rendered
+in the text exposition format without a client library:
+
+```python
+from titoos import Kernel, Metrics
+
+metrics = Metrics()
+kernel = Kernel(metrics=metrics)
+...
+text = metrics.render()             # serve with titoos.metrics.CONTENT_TYPE
+```
+
+| Series | Type | Labels |
+| --- | --- | --- |
+| `titoos_ticks_total` | counter | |
+| `titoos_tick_duration_seconds` | histogram | |
+| `titoos_agent_steps_total` | counter | `outcome`: `ok`, `failed` |
+| `titoos_agent_restarts_total` | counter | |
+| `titoos_messages_sent_total` | counter | |
+| `titoos_integration_calls_total` | counter | `integration`, `operation`, `outcome`: `ok`, `error`, `denied` |
+| `titoos_integration_call_duration_seconds` | histogram | `integration`, `operation` |
+| `titoos_tick`, `titoos_mailbox_messages` | gauge | |
+| `titoos_agents` | gauge | `state` |
+| `titoos_audit_healthy` | gauge | |
+| `titoos_audit_sink_errors_total` | counter | |
+| `titoos_build_info` | gauge | `version` |
+
+The dashboard serves them at `/metrics`. The `integration` and `operation`
+labels only name integrations that are installed and operations they
+advertise; anything else is counted as `unknown`, so agents cannot create
+series without bound. The two audit series appear when the kernel has an audit
+log. Add your own series to the same registry with `metrics.counter()`,
+`metrics.histogram()` and `metrics.gauge()`. A registry describes one kernel;
+give each kernel its own.
+
 ## GUI
 
 `titoos.gui` is a browser dashboard for a kernel, served by the standard
 library's HTTP server — still no dependencies. Try it on a demo kernel (a
 dispatcher, two workers of which one fails once and is restarted, and a
-collector):
+collector, with an access policy and metrics):
 
 ```bash
 python -m titoos.gui            # http://127.0.0.1:8765/ ; --host/--port to change
@@ -715,20 +886,93 @@ with KernelGUI(kernel, port=8765).start() as gui:   # port=0 picks a free port
 ```
 
 The page shows the tick, stop reason, every agent's state, parent, restarts and
-pending mail, the contents of each mailbox, recent tick reports, `kernel.errors`
-and the installed integrations. Its controls step the kernel, run it for N
-ticks, and post a message (or a `*` broadcast) onto the bus. Payloads typed as
-JSON are sent as JSON; anything else is sent as text.
+pending mail, the contents of each mailbox, recent tick reports,
+`kernel.errors`, the installed integrations, the access policy and the latest
+audit events. Its controls step the kernel, run it for N ticks, and post a
+message (or a `*` broadcast) onto the bus. Payloads typed as JSON are sent as
+JSON; anything else is sent as text.
 
 The page is a thin client over a JSON API that scripts can use too:
 
-| Endpoint | Does |
-| --- | --- |
-| `GET /api/state` | Everything the page shows. |
-| `GET /api/snapshot` | `kernel.snapshot().to_json()`. |
-| `POST /api/step` | Runs one tick; returns its `TickReport`. |
-| `POST /api/run` | Body `{"max_ticks": N}` (at most 10 000); returns the reports and stop reason. |
-| `POST /api/send` | Body `{"to": "...", "payload": ..., "metadata": {...}}`. |
+| Endpoint | Role | Does |
+| --- | --- | --- |
+| `GET /api/state` | viewer | Everything the page shows. |
+| `GET /api/whoami` | viewer | The caller's name and role. |
+| `GET /metrics` | viewer | The kernel's metrics, if it has a `Metrics` registry. |
+| `GET /api/snapshot` | operator | `kernel.snapshot().to_json()`. |
+| `POST /api/step` | operator | Runs one tick; returns its `TickReport`. |
+| `POST /api/run` | operator | Body `{"max_ticks": N}` (at most 10 000); returns the reports and stop reason. |
+| `POST /api/send` | operator | Body `{"to": "...", "payload": ..., "metadata": {...}}`. |
+| `GET /healthz` | | Liveness: `200` while the server answers. |
+| `GET /readyz` | | Readiness: `503` while an audit sink or a `checks=` callable is failing. |
+
+### Sign-in, roles and TLS
+
+Without tokens the dashboard is for one person on one machine. It binds to
+`127.0.0.1`, answers only to the host names it was bound under, and refuses
+`POST`s that are not JSON or that carry a foreign `Origin`, so another web page
+cannot drive your kernel. Everyone who can connect is an operator, so it
+refuses any address but a loopback one — unless you pass `insecure=True`
+because a proxy in front of it authenticates every request.
+
+To share it, give it tokens. Every route marked with a role above then needs
+`Authorization: Bearer <token>` of at least that role: viewers may read the
+state, the audit trail and the metrics; operators may also step, run, send
+messages and take snapshots.
+
+```python
+import os, ssl
+from titoos.gui import ApiToken, KernelGUI, Role
+
+context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+context.load_cert_chain("cert.pem", "key.pem")
+
+gui = KernelGUI(
+    kernel,
+    host="0.0.0.0",
+    port=8443,
+    tokens=[
+        ApiToken("alice", os.environ["ALICE_TOKEN"], Role.OPERATOR),
+        ApiToken("prometheus", os.environ["SCRAPE_TOKEN"], Role.VIEWER),
+    ],
+    ssl_context=context,
+)
+```
+
+- Make tokens with `generate_token()` or `python -m titoos.gui
+  --generate-token`. A token is at least 16 printable ASCII characters without
+  spaces; tokens are compared by SHA-256 digest in constant time and never
+  logged.
+- Serve HTTPS with `ssl_context`, or terminate TLS in front of the server, so
+  tokens never cross a network in clear text; the server logs a warning
+  otherwise. Handshakes run on each connection's own thread, so a client that
+  stalls one does not hold up the others.
+- The page asks for a token and keeps it in the tab's `sessionStorage` until
+  you sign out or close the tab. Viewers see the dashboard with its controls
+  disabled.
+- Wrong tokens (`401`, `gui.auth_failed`), missing roles (`403`,
+  `gui.forbidden`) and every operator action are recorded in the kernel's
+  audit log, if it has one, under the token's name.
+- `/healthz` and `/readyz` need no token and skip the host-name check, so load
+  balancers can probe by IP address. `/readyz` lists its individual checks only
+  to a caller with a valid token (without tokens, to an allowed host name).
+  `checks={"name": callable}` adds your own; keep them quick.
+
+`python -m titoos.gui` reads tokens from the environment, never from the
+command line, where other users of the machine could see them. Its tokens are
+named `operator` and `viewer`:
+
+```bash
+export TITOOS_GUI_OPERATOR_TOKEN="$(python -m titoos.gui --generate-token)"
+export TITOOS_GUI_VIEWER_TOKEN="$(python -m titoos.gui --generate-token)"   # optional
+export TITOOS_AUDIT_KEY="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+python -m titoos.gui --host 0.0.0.0 --certfile cert.pem --keyfile key.pem \
+    --audit-log audit.jsonl
+```
+
+`--audit-log` keeps a hash-chained trail, keyed with `TITOOS_AUDIT_KEY` when
+that is set. `--insecure` serves a non-loopback `--host` without sign-in, for
+use behind an authenticating proxy.
 
 Things to know:
 
@@ -739,12 +983,35 @@ Things to know:
 - **Messages come from `gui`** (change with `sender=`). That name has no
   mailbox, so an agent replying to it fails with `unknown recipient` unless you
   register an agent under that name to receive replies.
-- **It is local by default.** It binds to `127.0.0.1`, answers only to the
-  host names it was bound under, and refuses `POST`s that are not JSON or that
-  carry a foreign `Origin`, so another web page cannot drive your kernel. There
-  is no authentication: binding to another interface (with `allowed_hosts=`)
-  lets anyone who can reach it control the kernel.
+- **Changed in 0.3.0:** a non-loopback `host` without `tokens` is refused
+  unless `insecure=True`; before, `allowed_hosts=` alone served it to anyone
+  who could reach it.
 - Payloads that are not JSON-serializable are displayed by their `repr`.
+
+## Running in production
+
+TitoOS is a library: the process that runs the kernel is yours, and so are its
+deployment, restarts and secrets. A checklist for running one as a service:
+
+- **Limit what agents can reach.** Install only the integrations agents need,
+  with the narrowest allowlists, and give the kernel an `AccessPolicy`.
+- **Keep an audit trail** in a keyed `JsonLinesAuditSink`, send a copy off the
+  host (`LoggingAuditSink` into your log pipeline), and run
+  `verify_audit_trail` on a schedule.
+- **Scrape `/metrics`** with a viewer token. Alert on `titoos_audit_healthy`
+  dropping to 0, and on rising
+  `titoos_agent_steps_total{outcome="failed"}` and
+  `titoos_integration_calls_total{outcome="denied"}`.
+- **Serve the dashboard with tokens and TLS**, and point liveness probes at
+  `/healthz` and readiness probes at `/readyz`.
+- **Sign snapshots** with `key=` and write them with `save()`, so neither a
+  crash mid-write nor an edited file can be restored.
+- **Keep keys and tokens out of source code.** Load them from the environment
+  or a secret store; keys are at least 16 bytes (`secrets.token_bytes(32)`).
+- **Shut down cleanly.** Call `kernel.shutdown()`, then close the audit log.
+  `python -m titoos.gui` does both on `SIGTERM` as well as `Ctrl+C`.
+- **Read [CHANGELOG.md](CHANGELOG.md) before upgrading**, and report
+  vulnerabilities as described in [SECURITY.md](SECURITY.md).
 
 ## Troubleshooting
 
@@ -771,6 +1038,14 @@ Things to know:
 | `the agent card only offers ... at another origin (...)` | The peer's card points requests at another host, and titoos will not send the peer's `headers` there on the card's say-so. If you trust that host, pass it as `A2APeer(url, endpoint=...)`. |
 | `... if the agent speaks A2A 0.3, pass A2APeer(protocol_version='0.3')` | With `endpoint=` there is no card to read the version from, so titoos assumed A2A 1.0 and the peer refused it. Add `protocol_version="0.3"` for a 0.3 agent. |
 | `PlatformError: A2A peer 'x' is still running task ...` | The remote task outlasted the adapter's `timeout`; raise it with `A2AAdapter(..., timeout=...)`. |
+| `AccessDenied: agent 'x' is not allowed to call files:write_text` | The kernel's `AccessPolicy` gives no pattern matching that agent's name this permission. If the message goes on `it was spawned by 'p', which is not` (or `descends from 'p'`), the agent itself is allowed but an agent above it in the spawn lineage is not; grant the permission to `p` too. |
+| `AuditIntegrityError: ... ends in a partial record` (or `is not a chained audit record`) when opening an audit log | The file was cut off mid-line, or is not an audit trail. Run `verify_audit_trail` on it, move it aside and start a new file; titoos will not extend a chain it cannot continue. |
+| `AuditIntegrityError: line N: chain broken` on a trail that was rotated | The file was copy-truncated, so its first line continues the previous file. Pass `start=` the `last_hash` of verifying the previous file. If line 1 then "starts a new chain", a sink opened the emptied file afresh (say, after a restart): verify that file without `start=`. |
+| `AuditIntegrityError: line N: not in canonical form` | The line holds the right data but not the bytes titoos wrote, so something rewrote it: an editor, a JSON tool, or a copy that converted line endings to CRLF. Verify the original file. |
+| `SnapshotIntegrityError: the snapshot is not signed, but a key was given` | It was saved without `key=`. Re-save it signed, or load it without `key=` if you trust where it came from. `... signed with unknown key 'x'` means the key ring passed as `key=` has no entry for that key id. |
+| `ValueError: refusing to serve the dashboard on '0.0.0.0' without sign-in` | Since 0.3.0 a non-loopback `host` needs `tokens=`, or `insecure=True` behind an authenticating proxy. From the command line, set `TITOOS_GUI_OPERATOR_TOKEN`. |
+| The dashboard answers `401` or `403` | `401`: the request carried no token or a wrong one; sign in again on the page or send `Authorization: Bearer <token>`. `403`: the token's role is too low (viewers cannot step, run, send or snapshot) — or, without sign-in, the `Host` header is not one the server was bound under; add the name with `allowed_hosts=`. |
+| `/readyz` answers `503` | An audit sink is failing (`audit.last_error` says why: disk full, permissions, ...) or one of your `checks=` returned false or raised. Call it with a valid token to see which. |
 
 ## Layout
 
@@ -781,10 +1056,13 @@ Things to know:
 | `titoos/bus.py`, `titoos/message.py` | Mailboxes, routing and the `Message` type. |
 | `titoos/backends.py` | `SerialBackend`, `ThreadBackend`, `AsyncBackend`. |
 | `titoos/cuda.py` | `CudaBackend`: device placement and the tick barrier on the GPU. |
-| `titoos/persistence.py` | `Snapshot` and the records it serializes. |
+| `titoos/persistence.py` | `Snapshot`, the records it serializes, and snapshot signing. |
+| `titoos/policy.py` | `AccessPolicy` and `AccessDenied`. |
+| `titoos/audit.py` | `AuditLog`, its sinks and `verify_audit_trail`. |
+| `titoos/metrics.py` | `Metrics`: Prometheus counters, histograms and gauges. |
 | `titoos/integrations/` | HTTP, filesystem, shell, clock, MCP and A2A drivers, and the JSON-RPC plumbing MCP and A2A share. |
 | `titoos/platforms/` | `PlatformAdapter`, the platform registry and `A2AAdapter`. |
-| `titoos/gui/` | `KernelGUI`: the browser dashboard and its JSON API. |
+| `titoos/gui/` | `KernelGUI`: the browser dashboard, its JSON API, and sign-in (`auth.py`). |
 | `tests/` | Pytest suite, one module per area. |
 
 ## Tests

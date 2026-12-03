@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import partial
 from typing import TYPE_CHECKING, Any, Callable
 
 from .integrations.base import IntegrationProxy
@@ -81,9 +82,11 @@ class Context:
         """Register ``agent`` as a child of the running agent.
 
         The child is supervised by its parent: if it fails and exhausts its
-        restarts, the parent is notified (see :meth:`Kernel.register`).
+        restarts, the parent is notified (see :meth:`Kernel.register`). Under
+        an :class:`~titoos.policy.AccessPolicy` the child may only make the
+        integration calls that the running agent may make too.
         """
-        return self.kernel.register(agent, parent=self.agent.name)
+        return self.kernel._spawn(self.agent, agent)
 
     def children(self) -> tuple["Agent", ...]:
         """The agents spawned by the running agent that still exist."""
@@ -96,9 +99,11 @@ class Context:
         filesystem, a subprocess, the clock. The call happens inside the
         running step, so it stays inside the tick barrier like any other work.
         Unknown integrations and operations raise
-        :class:`~titoos.integrations.base.IntegrationError`.
+        :class:`~titoos.integrations.base.IntegrationError`, and calls the
+        kernel's access policy refuses raise its subclass
+        :class:`~titoos.policy.AccessDenied`.
         """
-        return self.kernel.integrations.call(integration, operation, *args, **kwargs)
+        return self.kernel._call_integration(self.agent, integration, operation, args, kwargs)
 
     def integration(self, name: str) -> "IntegrationProxy":
         """A restricted handle on the installed integration named ``name``.
@@ -108,7 +113,7 @@ class Context:
         ``ctx.call("http", "get", url)`` and nothing more: an agent cannot
         reach an unadvertised method or close a resource other agents share.
         """
-        return IntegrationProxy(self.kernel.integrations.get(name))
+        return IntegrationProxy(self.kernel.integrations.get(name), partial(self.call, name))
 
     def wait(self) -> None:
         """Block the agent until a message arrives.
@@ -132,6 +137,10 @@ class Agent:
     restart_policy: "RestartPolicy" = RestartPolicy.NEVER
     #: Maximum number of restarts before the failure becomes permanent.
     max_restarts: int = 3
+    #: Names of the agents that spawned this one at runtime, nearest first;
+    #: empty for agents the application registered itself. Set by
+    #: :meth:`Context.spawn`.
+    lineage: tuple[str, ...] = ()
 
     def __init__(self, name: str) -> None:
         if not name:
