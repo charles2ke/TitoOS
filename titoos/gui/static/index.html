@@ -11,6 +11,7 @@
     --bad: #f87171; --idle: #a78bfa;
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   body { margin: 0; font: 14px/1.4 system-ui, sans-serif; background: var(--bg); color: var(--text); }
   header { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; padding: 12px 20px; border-bottom: 1px solid var(--line); }
   header h1 { margin: 0; font-size: 18px; }
@@ -31,6 +32,14 @@
   .s-ready { background: var(--accent); } .s-running { background: var(--warn); }
   .s-waiting { background: var(--idle); } .s-done { background: var(--ok); }
   .s-failed { background: var(--bad); }
+  .o-ok { background: var(--ok); } .o-error { background: var(--bad); }
+  .o-denied { background: var(--warn); }
+  .who { margin-left: auto; display: flex; gap: 10px; align-items: center; color: var(--muted); }
+  .who b { color: var(--text); }
+  .ok { color: var(--ok); }
+  .login { max-width: 420px; margin: 48px auto; }
+  .login form { grid-template-columns: auto 1fr; }
+  .login input { width: 100%; }
   .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   button, input, select { font: inherit; color: var(--text); background: #0b1220; border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; }
   button { cursor: pointer; background: #0c4a6e; border-color: #0369a1; }
@@ -47,6 +56,7 @@
   #status { min-height: 1.4em; margin-top: 8px; }
   ul.list { list-style: none; margin: 0; padding: 0; }
   ul.list li { padding: 5px 0; border-bottom: 1px solid var(--line); }
+  #audit td { white-space: nowrap; }
 </style>
 </head>
 <body>
@@ -57,8 +67,23 @@
   <div class="stat">last run stopped <b id="stop-reason">-</b></div>
   <div class="stat">quiescent <b id="quiescent">-</b></div>
   <div class="stat">backend <b id="backend">-</b></div>
+  <div class="stat">audit <b id="audit-status">-</b></div>
+  <div class="who" id="who" hidden>
+    <span>signed in as <b id="who-name"></b></span>
+    <button id="sign-out" type="button">Sign out</button>
+  </div>
 </header>
-<main>
+<section class="login" id="login" hidden aria-labelledby="login-h">
+  <h2 id="login-h">Sign in</h2>
+  <p class="muted">This dashboard needs an access token. Ask whoever runs it for one.</p>
+  <form id="login-form">
+    <label for="token">Token</label>
+    <input id="token" type="password" autocomplete="current-password" spellcheck="false">
+    <button type="submit">Sign in</button>
+  </form>
+  <div id="login-status" class="error" role="status"></div>
+</section>
+<main id="app" hidden>
   <section aria-labelledby="controls-h">
     <h2 id="controls-h">Controls</h2>
     <div class="controls">
@@ -73,8 +98,9 @@
       <select id="send-to"></select>
       <label for="send-payload">Payload</label>
       <input id="send-payload" placeholder='text, or JSON such as {"job": 1}'>
-      <button type="submit">Send message</button>
+      <button id="send-button" type="submit">Send message</button>
     </form>
+    <p id="viewer-note" class="muted" hidden>Read-only: your token has the viewer role.</p>
     <div id="status" role="status"></div>
   </section>
 
@@ -108,10 +134,38 @@
     <h2 id="integrations-h">Integrations</h2>
     <ul class="list" id="integrations"></ul>
   </section>
+
+  <section aria-labelledby="policy-h">
+    <h2 id="policy-h">Access policy</h2>
+    <ul class="list" id="policy"></ul>
+  </section>
+
+  <section class="wide" aria-labelledby="audit-h">
+    <h2 id="audit-h">Audit trail</h2>
+    <table>
+      <thead><tr><th class="num">#</th><th>Time (UTC)</th><th>Actor</th><th>Action</th><th>Target</th><th>Outcome</th></tr></thead>
+      <tbody id="audit"></tbody>
+    </table>
+  </section>
 </main>
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
+const TOKEN_KEY = "titoos.token";
+const OPERATOR_CONTROLS = ["step", "run", "max-ticks", "send-to", "send-payload", "send-button"];
+let role = null;
+
+class AuthError extends Error {}
+
+function storedToken() {
+  try { return sessionStorage.getItem(TOKEN_KEY); } catch (_) { return null; }
+}
+
+function forgetToken() {
+  try { sessionStorage.removeItem(TOKEN_KEY); } catch (_) { /* storage disabled */ }
+}
+
+function canOperate() { return role === "operator"; }
 
 function el(tag, text, cls) {
   const node = document.createElement(tag);
@@ -144,14 +198,57 @@ function show(text, isError) {
 
 async function api(method, path, body) {
   const init = { method, headers: {} };
+  const token = storedToken();
+  if (token) init.headers["Authorization"] = `Bearer ${token}`;
   if (method === "POST") {
     init.headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(body || {});
   }
   const response = await fetch(path, init);
-  const data = await response.json();
+  let data = {};
+  try { data = await response.json(); } catch (_) { /* not JSON */ }
+  if (response.status === 401) throw new AuthError(data.error || "sign-in required");
   if (!response.ok) throw new Error(data.error || response.statusText);
   return data;
+}
+
+function showLogin(message) {
+  role = null;
+  $("app").hidden = true;
+  $("who").hidden = true;
+  // Whoever signs in next must not see what the last user typed or did.
+  show("", false);
+  $("send-form").reset();
+  $("login").hidden = false;
+  $("login-status").textContent = message || "";
+  $("token").focus();
+}
+
+function signedOut(message) {
+  forgetToken();
+  showLogin(message);
+}
+
+async function signIn() {
+  let me;
+  try {
+    me = await api("GET", "/api/whoami");
+  } catch (err) {
+    if (err instanceof AuthError) {
+      signedOut(storedToken() ? "That token was not accepted." : "");
+    } else {
+      showLogin(`Cannot reach the dashboard: ${err.message}`);
+    }
+    return;
+  }
+  role = me.role;
+  $("login").hidden = true;
+  $("app").hidden = false;
+  $("who").hidden = !me.auth;
+  $("who-name").textContent = `${me.name} (${me.role})`;
+  for (const id of OPERATOR_CONTROLS) $(id).disabled = !canOperate();
+  $("viewer-note").hidden = canOperate();
+  await refresh();
 }
 
 function names(list) { return list.length ? list.join(", ") : "-"; }
@@ -199,6 +296,29 @@ function render(state) {
 
   fill($("integrations"), state.integrations.map((name) => el("li", name)), "None installed.");
 
+  const policy = state.policy;
+  fill($("policy"), policy ? Object.entries(policy).map(([pattern, permissions]) => {
+    const item = el("li");
+    item.append(el("code", pattern), el("span", " may call ", "muted"),
+      el("span", permissions.length ? permissions.join(", ") : "nothing"));
+    return item;
+  }) : [], policy ? "The policy grants nothing; every call is refused."
+    : "No access policy: every agent may call every integration.");
+
+  const audit = state.audit;
+  const auditStatus = $("audit-status");
+  auditStatus.textContent = !audit.enabled ? "off" : audit.healthy ? "healthy" : "FAILING";
+  auditStatus.className = !audit.enabled ? "" : audit.healthy ? "ok" : "error";
+  fill($("audit"), audit.events.map((e) => {
+    const row = el("tr");
+    const outcome = el("td");
+    outcome.append(el("span", e.outcome, `badge o-${e.outcome}`));
+    row.append(el("td", e.seq, "num"), el("td", String(e.time).replace("T", " ").replace(/\.\d+Z$/, ""), "muted"),
+      el("td", e.actor), el("td", e.action), el("td", e.target || "-", "muted"), outcome);
+    row.title = JSON.stringify(e.details);
+    return row;
+  }), audit.enabled ? "No events recorded yet." : "Auditing is off for this kernel.", "tr");
+
   const select = $("send-to");
   const current = select.value;
   const options = [el("option", "* (broadcast)")];
@@ -213,10 +333,12 @@ function render(state) {
 }
 
 async function refresh() {
+  if (role === null) return;
   try {
     render(await api("GET", "/api/state"));
   } catch (err) {
-    show(`Refresh failed: ${err.message}`, true);
+    if (err instanceof AuthError) signedOut("Your session ended. Sign in again.");
+    else show(`Refresh failed: ${err.message}`, true);
   }
 }
 
@@ -225,9 +347,10 @@ async function action(button, fn) {
   try {
     show(await fn(), false);
   } catch (err) {
-    show(err.message, true);
+    if (err instanceof AuthError) signedOut("Your session ended. Sign in again.");
+    else show(err.message, true);
   } finally {
-    button.disabled = false;
+    button.disabled = !canOperate();
     await refresh();
   }
 }
@@ -244,6 +367,22 @@ $("run").addEventListener("click", () => action($("run"), async () => {
 
 $("refresh").addEventListener("click", refresh);
 
+$("login-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const value = $("token").value.trim();
+  if (!value) return;
+  try {
+    sessionStorage.setItem(TOKEN_KEY, value);
+  } catch (_) {
+    $("login-status").textContent = "This browser blocks session storage, which sign-in needs.";
+    return;
+  }
+  $("token").value = "";
+  signIn();
+});
+
+$("sign-out").addEventListener("click", () => signedOut("Signed out."));
+
 $("send-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const button = event.submitter || $("send-form").querySelector("button");
@@ -257,8 +396,8 @@ $("send-form").addEventListener("submit", (event) => {
   });
 });
 
-setInterval(() => { if ($("auto").checked) refresh(); }, 2000);
-refresh();
+setInterval(() => { if (role !== null && $("auto").checked) refresh(); }, 2000);
+signIn();
 </script>
 </body>
 </html>

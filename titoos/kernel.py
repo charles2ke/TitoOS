@@ -7,15 +7,22 @@ import logging
 import threading
 from dataclasses import dataclass
 from enum import Enum
+from time import perf_counter
 from types import TracebackType
-from typing import Callable, Iterator, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Sequence
 
 from .agent import Agent, AgentState, Context, FunctionAgent, RestartPolicy
 from .backends import AsyncBackend, ExecutionBackend, SerialBackend, ThreadBackend
 from .bus import MessageBus, _Outbox
 from .integrations import Integration, IntegrationRegistry
 from .message import Message
+from .metrics import _KernelInstruments
 from .persistence import AgentFactory, AgentRecord, FinishedAgent, Snapshot
+from .policy import AccessDenied, AccessPolicy
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from .audit import AuditLog
+    from .metrics import Metrics
 
 
 #: Payload of the message a supervisor receives when a child fails for good.
@@ -82,12 +89,21 @@ class Kernel:
 
         with Kernel(max_workers=8) as kernel:
             kernel.run()
+
+    ``policy`` limits which agents may call which integration operations,
+    ``audit`` records who did what, and ``metrics`` keeps Prometheus series
+    about the kernel; see :mod:`titoos.policy`, :mod:`titoos.audit` and
+    :mod:`titoos.metrics`. Each is off unless given.
     """
 
     def __init__(
         self,
         max_workers: int = 1,
         backend: ExecutionBackend | None = None,
+        *,
+        policy: AccessPolicy | None = None,
+        audit: "AuditLog | None" = None,
+        metrics: "Metrics | None" = None,
     ) -> None:
         if max_workers < 1:
             raise ValueError("max_workers must be at least 1")
@@ -96,6 +112,16 @@ class Kernel:
         self.bus = MessageBus()
         #: Drivers agents use to reach the world outside the kernel.
         self.integrations = IntegrationRegistry()
+        #: Which agents may call which integration operations. ``None``, the
+        #: default, lets every agent call every installed integration.
+        self.policy = policy
+        #: Where agent lifecycle events and integration calls are recorded.
+        #: The kernel never closes it; its owner does.
+        self.audit = audit
+        self._metrics: Metrics | None = None
+        self._instruments: _KernelInstruments | None = None
+        if metrics is not None:
+            self._bind_metrics(metrics)
         self.max_workers = max_workers
         self.backend = backend
         self._agents: dict[str, Agent] = {}
@@ -113,6 +139,15 @@ class Kernel:
     @property
     def tick(self) -> int:
         return self._tick
+
+    @property
+    def metrics(self) -> "Metrics | None":
+        """The registry holding this kernel's Prometheus series, if any."""
+        return self._metrics
+
+    def _bind_metrics(self, metrics: "Metrics") -> None:
+        self._instruments = _KernelInstruments(metrics, self)
+        self._metrics = metrics
 
     @property
     def agents(self) -> tuple[Agent, ...]:
@@ -137,7 +172,11 @@ class Kernel:
 
         Safe to call from a worker thread, e.g. via :meth:`Context.spawn`.
         Agents registered during a tick start running on the next one.
-        ``parent`` links the agent to its supervisor.
+        ``parent`` links the agent to its supervisor. ``agent.lineage``, set
+        by :meth:`Context.spawn`, names the agents that spawned it; the access
+        policy uses it to keep the agent from holding more than they do.
+        :meth:`Context.spawn` calls this with the kernel's lock held, so an
+        override must not wait there for another thread that uses the kernel.
         """
         with self._lock:
             if agent.name in self._agents:
@@ -146,7 +185,97 @@ class Kernel:
                 agent.parent = parent
             self._agents[agent.name] = agent
             self.bus.register(agent.name)
+        audit = self.audit
+        if audit is not None:
+            audit.record(
+                "agent.registered",
+                actor=agent.lineage[0] if agent.lineage else "operator",
+                target=agent.name,
+                kind=type(agent).__name__,
+                parent=agent.parent,
+                tick=self._tick,
+            )
         return agent
+
+    def _spawn(self, spawner: Agent, agent: Agent) -> Agent:
+        """Register ``agent`` as ``spawner``'s child, for :meth:`Context.spawn`.
+
+        The lineage is set before :meth:`register` runs, so an override of it
+        sees the lineage the policy checks. The lock is held throughout, so no
+        other thread can register the agent in between, and the lineage of an
+        agent that is already registered never changes, not even briefly.
+        """
+        with self._lock:  # re-entrant, so register() takes it too
+            if agent.name in self._agents:
+                raise ValueError(f"agent already registered: {agent.name!r}")
+            previous = agent.lineage
+            agent.lineage = (spawner.name, *spawner.lineage)
+            try:
+                return self.register(agent, parent=spawner.name)
+            except BaseException:
+                # An override may fail after registering the agent; it then
+                # runs, so it must keep its lineage.
+                if self._agents.get(agent.name) is not agent:
+                    agent.lineage = previous
+                raise
+
+    def _call_integration(
+        self,
+        agent: Agent,
+        integration: str,
+        operation: str,
+        args: tuple[Any, ...],
+        kwargs: Mapping[str, Any],
+    ) -> Any:
+        """Run one integration call for ``agent``: policy, then audit and metrics."""
+        policy, audit, instruments = self.policy, self.audit, self._instruments
+        if policy is None and audit is None and instruments is None:
+            return self.integrations.call(integration, operation, *args, **kwargs)
+        target = f"{integration}:{operation}"
+        if policy is not None:
+            refusal = _refusal(policy, agent, integration, operation)
+            if refusal is not None:
+                reason, denied_by = refusal
+                if audit is not None:
+                    audit.record(
+                        "integration.call",
+                        actor=agent.name,
+                        target=target,
+                        outcome="denied",
+                        tick=self._tick,
+                        denied_by=denied_by,
+                    )
+                if instruments is not None:
+                    instruments.call(self.integrations, integration, operation, "denied", None)
+                # Checked before the registry, so a refusal does not reveal
+                # whether the integration is installed.
+                raise AccessDenied(
+                    reason, agent=agent.name, integration=integration, operation=operation
+                )
+        started = perf_counter()
+        try:
+            result = self.integrations.call(integration, operation, *args, **kwargs)
+        except BaseException as exc:
+            elapsed = perf_counter() - started
+            if audit is not None:
+                # The error's type only: its message may quote user data.
+                audit.record(
+                    "integration.call",
+                    actor=agent.name,
+                    target=target,
+                    outcome="error",
+                    tick=self._tick,
+                    error=type(exc).__name__,
+                )
+            if instruments is not None:
+                instruments.call(self.integrations, integration, operation, "error", elapsed)
+            raise
+        elapsed = perf_counter() - started
+        if audit is not None:
+            audit.record("integration.call", actor=agent.name, target=target, tick=self._tick)
+        if instruments is not None:
+            instruments.call(self.integrations, integration, operation, "ok", elapsed)
+        return result
 
     def install(self, integration: Integration) -> Integration:
         """Install an integration agents can reach through ``ctx.call()``.
@@ -291,6 +420,9 @@ class Kernel:
 
     def _step(self, live: tuple[Agent, ...]) -> TickReport:
         """One tick over ``live``, the live agents as of this tick boundary."""
+        instruments, audit = self._instruments, self.audit
+        started = perf_counter() if instruments is not None else 0.0
+        errors_before = len(self.errors) if audit is not None else 0
         self._tick += 1
         tick = self._tick
         # Drain every mailbox up front so the set of messages an agent sees is
@@ -347,6 +479,12 @@ class Kernel:
 
         ran = tuple(a.name for a, ok in zip(scheduled, outcomes) if ok)
         failed = tuple(a.name for a, ok in zip(scheduled, outcomes) if not ok)
+        if audit is not None:
+            self._audit_tick(audit, tick, scheduled, outcomes, restarted, errors_before)
+        if instruments is not None:
+            instruments.tick(
+                perf_counter() - started, len(ran), len(failed), len(restarted), len(sent)
+            )
         return TickReport(
             tick=tick,
             ran=ran,
@@ -354,6 +492,35 @@ class Kernel:
             waiting=tuple(waiting),
             restarted=restarted,
         )
+
+    def _audit_tick(
+        self,
+        audit: "AuditLog",
+        tick: int,
+        scheduled: Sequence[Agent],
+        outcomes: Sequence[bool],
+        restarted: tuple[str, ...],
+        errors_before: int,
+    ) -> None:
+        """Record the agents that failed or finished during ``tick``."""
+        with self._lock:
+            new_errors = self.errors[errors_before:]
+        error_types: dict[str, str] = {}
+        for name, exc in new_errors:
+            error_types.setdefault(name, type(exc).__name__)
+        for agent, ok in zip(scheduled, outcomes):
+            if not ok:
+                audit.record(
+                    "agent.failed",
+                    actor=agent.name,
+                    outcome="error",
+                    tick=tick,
+                    error=error_types.get(agent.name),
+                    restarted=agent.name in restarted,
+                    restarts=agent.restarts,
+                )
+            elif agent.state is AgentState.DONE:
+                audit.record("agent.done", actor=agent.name, tick=tick)
 
     def run(self, max_ticks: int = 100) -> list[TickReport]:
         """Run until the agents finish, go quiescent, or ``max_ticks`` is hit.
@@ -414,6 +581,7 @@ class Kernel:
                     parent=agent.parent,
                     restarts=agent.restarts,
                     data=agent.save_state(),
+                    lineage=agent.lineage,
                 )
                 for agent in self._agents.values()
             )
@@ -431,6 +599,10 @@ class Kernel:
         factories: dict[str, AgentFactory],
         max_workers: int = 1,
         backend: "ExecutionBackend | None" = None,
+        *,
+        policy: AccessPolicy | None = None,
+        audit: "AuditLog | None" = None,
+        metrics: "Metrics | None" = None,
     ) -> "Kernel":
         """Rebuild a kernel from ``snapshot``.
 
@@ -442,6 +614,10 @@ class Kernel:
         that had already finished are restored as
         :class:`~titoos.persistence.FinishedAgent` placeholders when no
         factory is given, since they can never run again.
+
+        ``policy``, ``audit`` and ``metrics`` are as for :class:`Kernel`; none
+        of them is part of a snapshot. Restoring is recorded as one
+        ``kernel.restored`` audit event rather than an event per agent.
         """
         live_kinds = {
             r.kind for r in snapshot.agents if AgentState(r.state) not in _FINISHED
@@ -451,6 +627,10 @@ class Kernel:
             raise KeyError(f"no factory for agent kind(s): {', '.join(missing)}")
 
         kernel = cls(max_workers=max_workers, backend=backend)
+        if policy is not None:
+            kernel.policy = policy
+        audit = kernel.audit if audit is None else audit
+        kernel.audit = None
         kernel._tick = snapshot.tick
         for record in snapshot.agents:
             factory = factories.get(record.kind)
@@ -465,6 +645,7 @@ class Kernel:
                 )
             agent.parent = record.parent
             agent.restarts = record.restarts
+            agent.lineage = tuple(record.lineage)
             agent.load_state(dict(record.data))
             kernel.register(agent)
             # Set the lifecycle state after registration so a restored WAITING
@@ -481,6 +662,18 @@ class Kernel:
                 kernel.bus.register(agent.name)
             elif not kernel.bus.pending(agent.name):
                 kernel.bus.unregister(agent.name)
+        # Bound last: a registry tied to a kernel that failed to restore could
+        # never be given to another one.
+        if metrics is not None:
+            kernel._bind_metrics(metrics)
+        kernel.audit = audit
+        if audit is not None:
+            audit.record(
+                "kernel.restored",
+                actor="operator",
+                tick=snapshot.tick,
+                agents=len(snapshot.agents),
+            )
         return kernel
 
     def shutdown(self, wait: bool = True) -> None:
@@ -597,3 +790,24 @@ class Kernel:
 #: The original Kernel.step, so run() can tell when it has been overridden,
 #: replaced or patched.
 _KERNEL_STEP = Kernel.step
+
+
+def _refusal(
+    policy: AccessPolicy, agent: Agent, integration: str, operation: str
+) -> tuple[str, str] | None:
+    """Why ``policy`` refuses the call and whose permissions refused it, if it does.
+
+    A spawned agent needs its own permission and that of each ancestor in its
+    spawn lineage, so it never holds more than the agents that created it.
+    """
+    call = f"{integration}:{operation}"
+    if not policy.allows(agent.name, integration, operation):
+        return f"agent {agent.name!r} is not allowed to call {call}", agent.name
+    for depth, ancestor in enumerate(agent.lineage):
+        if not policy.allows(ancestor, integration, operation):
+            how = "was spawned by" if depth == 0 else "descends from"
+            return (
+                f"agent {agent.name!r} is not allowed to call {call}: "
+                f"it {how} {ancestor!r}, which is not"
+            ), ancestor
+    return None

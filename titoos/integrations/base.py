@@ -15,7 +15,7 @@ integration.
 from __future__ import annotations
 
 import threading
-from typing import Any, Iterable, Iterator, Mapping
+from typing import Any, Callable, Iterable, Iterator, Mapping
 
 
 class IntegrationError(RuntimeError):
@@ -83,10 +83,17 @@ class IntegrationProxy:
     this proxy instead, so the advertised surface is the whole surface.
     """
 
-    __slots__ = ("_integration",)
+    __slots__ = ("_integration", "_invoke")
 
-    def __init__(self, integration: Integration) -> None:
+    def __init__(
+        self,
+        integration: Integration,
+        invoke: Callable[..., Any] | None = None,
+    ) -> None:
         object.__setattr__(self, "_integration", integration)
+        # How operations are run: the kernel passes a callable that applies
+        # its access policy, audit log and metrics; on its own, the driver.
+        object.__setattr__(self, "_invoke", integration.call if invoke is None else invoke)
 
     @property
     def name(self) -> str:
@@ -98,7 +105,7 @@ class IntegrationProxy:
 
     def call(self, operation: str, /, *args: Any, **kwargs: Any) -> Any:
         """Invoke ``operation``, exactly as :meth:`Context.call` would."""
-        return self._integration.call(operation, *args, **kwargs)
+        return self._invoke(operation, *args, **kwargs)
 
     def __getattr__(self, attribute: str) -> Any:
         integration: Integration = object.__getattribute__(self, "_integration")
@@ -108,9 +115,10 @@ class IntegrationProxy:
                 f"{attribute!r}; available: "
                 f"{', '.join(integration.operations) or 'none'}"
             )
+        invoke = object.__getattribute__(self, "_invoke")
 
         def operation(*args: Any, **kwargs: Any) -> Any:
-            return integration.call(attribute, *args, **kwargs)
+            return invoke(attribute, *args, **kwargs)
 
         operation.__name__ = attribute
         return operation

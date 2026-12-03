@@ -3,6 +3,15 @@
 from typing import TYPE_CHECKING, Any
 
 from .agent import Agent, AgentState, Context, FunctionAgent, RestartPolicy
+from .audit import (
+    AuditEvent,
+    AuditIntegrityError,
+    AuditLog,
+    AuditSink,
+    JsonLinesAuditSink,
+    LoggingAuditSink,
+    verify_audit_trail,
+)
 from .backends import AsyncBackend, ExecutionBackend, SerialBackend, ThreadBackend
 from .bus import MessageBus
 from .cuda import CudaBackend, CudaUnavailableError
@@ -26,7 +35,9 @@ from .integrations import (
 )
 from .kernel import CHILD_FAILED, Kernel, StopReason, TickReport
 from .message import BROADCAST, Message
-from .persistence import AgentFactory, AgentRecord, Snapshot
+from .metrics import Metrics
+from .persistence import AgentFactory, AgentRecord, Snapshot, SnapshotIntegrityError
+from .policy import AccessDenied, AccessPolicy
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from .platforms import (
@@ -46,12 +57,18 @@ __all__ = [
     "A2APeer",
     "A2AResult",
     "A2ATaskList",
+    "AccessDenied",
+    "AccessPolicy",
     "Agent",
     "AgentFactory",
     "AgentRecord",
     "AgentState",
     "AsyncBackend",
     "AsyncPlatformAgent",
+    "AuditEvent",
+    "AuditIntegrityError",
+    "AuditLog",
+    "AuditSink",
     "BROADCAST",
     "CHILD_FAILED",
     "CallableAdapter",
@@ -68,12 +85,15 @@ __all__ = [
     "Integration",
     "IntegrationError",
     "IntegrationRegistry",
+    "JsonLinesAuditSink",
     "JsonRpcError",
     "Kernel",
+    "LoggingAuditSink",
     "McpIntegration",
     "McpToolResult",
     "Message",
     "MessageBus",
+    "Metrics",
     "Outbound",
     "PlatformAdapter",
     "PlatformAgent",
@@ -83,9 +103,11 @@ __all__ = [
     "SerialBackend",
     "ShellIntegration",
     "Snapshot",
+    "SnapshotIntegrityError",
     "StopReason",
     "ThreadBackend",
     "TickReport",
+    "verify_audit_trail",
 ]
 
 #: Names served lazily from :mod:`titoos.platforms`. Importing that package is
@@ -121,4 +143,4 @@ def __dir__() -> list[str]:
     return sorted(__all__)
 
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
