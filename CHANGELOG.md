@@ -9,6 +9,15 @@ version is 0, a minor release may break compatibility, and says so here.
 
 ### Added
 
+- Real-GPU tests for `CudaBackend` carry a `gpu` pytest marker, cover every
+  visible device with threaded ticks, and print the GPU, driver and library
+  versions. Setting `TITOOS_REQUIRE_GPU=torch` (or `cupy`) turns their skip
+  into a failure on machines that should have a GPU.
+- CI also runs the test suite on Linux aarch64.
+- README: which hardware `CudaBackend` is verified on (no real GPU run is
+  recorded yet), a decision on AWS Trainium (not supported for now; plan for a
+  `torch.accelerator` driver), and how to run GPU agents in an AWS AI Factory
+  with in-factory model endpoints and a private CA.
 - `AccessPolicy`: per-agent, default-deny permissions for integration
   operations. Spawned agents also need the permissions of every agent above
   them. A refused call raises `AccessDenied`, an `IntegrationError`.

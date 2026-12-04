@@ -1,4 +1,8 @@
 import contextlib
+import importlib
+import os
+import platform
+import shutil
 import subprocess
 import sys
 import threading
@@ -435,8 +439,29 @@ def test_importing_titoos_does_not_import_a_gpu_library():
     subprocess.run([sys.executable, "-c", code], check=True)
 
 
+#: Real-GPU tests: they run only where PyTorch or CuPy sees a CUDA device and
+#: are skipped everywhere else, so CI without GPUs is unaffected. Select them
+#: with ``-m gpu``. On a machine that should have a GPU, set
+#: ``TITOOS_REQUIRE_GPU`` to the libraries that must work (``torch``,
+#: ``cupy`` or ``torch,cupy``) so that a missing library or device fails
+#: these tests instead of skipping them.
+gpu = pytest.mark.gpu
+
+LIBRARIES = ("torch", "cupy")
+
+
+def _unavailable(name, reason):
+    required = os.environ.get("TITOOS_REQUIRE_GPU", "").replace(" ", "").split(",")
+    if name in required:
+        pytest.fail(f"TITOOS_REQUIRE_GPU names {name}, but {reason}")
+    pytest.skip(reason)
+
+
 def _gpu_library(name):
-    library = pytest.importorskip(name)
+    try:
+        library = importlib.import_module(name)
+    except Exception as exc:  # noqa: BLE001 - a broken install is as unusable as a missing one
+        _unavailable(name, f"{name} is not usable ({exc})")
     try:
         if name == "torch":
             count = library.cuda.device_count() if library.cuda.is_available() else 0
@@ -445,10 +470,34 @@ def _gpu_library(name):
     except Exception:  # noqa: BLE001 - e.g. no CUDA driver
         count = 0
     if count < 1:
-        pytest.skip(f"{name} sees no CUDA device")
+        _unavailable(name, f"{name} sees no CUDA device")
     return library
 
 
+def _current_device(library):
+    if library.__name__ == "torch":
+        return library.cuda.current_device()
+    return library.cuda.runtime.getDevice()
+
+
+def _gpu_range(library, n):
+    """``0, 1, ..., n - 1`` as an int64 array on the current device."""
+    if library.__name__ == "torch":
+        return library.arange(n, dtype=library.int64, device="cuda")
+    return library.arange(n, dtype=library.int64)
+
+
+def _to_current_device(library, array):
+    if library.__name__ == "torch":
+        return array.to("cuda")
+    return array.copy()  # onto the current device
+
+
+def _device_of(library, array):
+    return array.device.index if library.__name__ == "torch" else array.device.id
+
+
+@gpu
 def test_torch_agents_compute_on_their_devices_across_the_barrier():
     torch = _gpu_library("torch")
     kernel = make_kernel("torch")
@@ -476,6 +525,7 @@ def test_torch_agents_compute_on_their_devices_across_the_barrier():
     assert seen == [(devices[0], devices[1 % len(devices)], 999_999 * 1_000_000)]
 
 
+@gpu
 def test_cupy_agents_compute_on_their_devices_across_the_barrier():
     cupy = _gpu_library("cupy")
     kernel = make_kernel("cupy")
@@ -501,3 +551,83 @@ def test_cupy_agents_compute_on_their_devices_across_the_barrier():
         kernel.run()
 
     assert seen == [(devices[0], devices[1 % len(devices)], 999_999 * 1_000_000)]
+
+
+@gpu
+@pytest.mark.parametrize("name", LIBRARIES)
+def test_every_device_computes_under_threaded_ticks(name):
+    library = _gpu_library(name)
+    backend = CudaBackend(driver=name, max_workers=4)
+    devices = backend.devices
+    workers = [f"worker-{i}" for i in range(2 * len(devices))]
+    n = 1 << 20
+    seen, totals = {}, []
+
+    def worker(ctx):
+        # Two steps each, so a placement has to survive the tick barrier.
+        steps = seen.setdefault(ctx.agent.name, [])
+        steps.append((_current_device(library), backend.device_of(ctx.agent.name)))
+        ctx.send("collector", _gpu_range(library, n) * len(steps))
+        if len(steps) == 2:
+            ctx.exit()
+
+    def collector(ctx):
+        for message in ctx.inbox:
+            array = message.payload
+            local = _to_current_device(library, array)
+            totals.append(
+                (_device_of(library, array), _device_of(library, local), int(local.sum()))
+            )
+        if len(totals) == 2 * len(workers):
+            ctx.exit()
+
+    with Kernel(backend=backend) as kernel:
+        kernel.spawn("collector", collector).cuda_device = devices[0]
+        for worker_name in workers:
+            kernel.spawn(worker_name, worker)
+        kernel.run(max_ticks=10)
+
+    assert kernel.errors == []
+    placed = set()
+    for worker_name in workers:
+        # Each worker kept one device, and it was current during its steps.
+        ((current, assigned), again) = seen[worker_name]
+        assert current == assigned and again == (current, assigned)
+        placed.add(assigned)
+    assert placed == set(devices)
+    base = n * (n - 1) // 2
+    assert sorted(total for *_, total in totals) == [base] * len(workers) + [
+        2 * base
+    ] * len(workers)
+    assert {source for source, _, _ in totals} == set(devices)
+    assert {local for _, local, _ in totals} == {devices[0]}
+
+
+@gpu
+@pytest.mark.parametrize("name", LIBRARIES)
+def test_report_the_gpu_environment(name):
+    """Prints what to record in the README; run with ``-rP`` to see it."""
+    library = _gpu_library(name)
+    backend = CudaBackend(driver=name)
+    report = {
+        "machine": platform.machine(),
+        "python": platform.python_version(),
+        name: library.__version__,
+    }
+    if name == "torch":
+        report["cuda runtime"] = library.version.cuda
+    else:
+        report["cuda runtime"] = library.cuda.runtime.runtimeGetVersion()
+        report["cuda driver api"] = library.cuda.runtime.driverGetVersion()
+    if shutil.which("nvidia-smi"):
+        result = subprocess.run(
+            ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        report["nvidia driver"] = result.stdout.split("\n", 1)[0].strip() or None
+    report["devices"] = backend.describe()["devices"]
+    for key, value in report.items():
+        print(f"{key}: {value}")
+    assert report["devices"]
