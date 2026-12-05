@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import io
 import json
 import shutil
 import sys
 import threading
+import urllib.request
 from datetime import datetime, timedelta, timezone
+from email.message import Message
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from urllib.response import addinfourl
 
 import pytest
 
@@ -349,6 +353,60 @@ def test_http_redirect_outside_the_allowlist_is_blocked(http_server):
     http = HttpIntegration(allowed_hosts=["127.0.0.1"])
     with pytest.raises(IntegrationError):
         http.get(f"{http_server}/elsewhere")
+
+
+def test_http_https_only_rejects_plaintext_before_opening(http_server, monkeypatch):
+    http = HttpIntegration(
+        allowed_hosts=["127.0.0.1"],
+        headers={"Authorization": "******"},
+        require_https=True,
+    )
+    monkeypatch.setattr(
+        urllib.request, "build_opener", lambda *args: pytest.fail("opened a request")
+    )
+    with pytest.raises(IntegrationError, match="HTTPS is required"):
+        http.post_json(f"{http_server}/things", {})
+
+
+@pytest.mark.parametrize(
+    "location", ["http://example.com/target", "https://example.com/target"]
+)
+def test_http_https_only_checks_redirects(monkeypatch, location):
+    seen = []
+
+    class FakeHTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, request):
+            seen.append((request.full_url, request.get_header("Authorization")))
+            headers = Message()
+            if request.full_url.endswith("/start"):
+                headers["Location"] = location
+                response = addinfourl(io.BytesIO(), headers, request.full_url, 302)
+            else:
+                response = addinfourl(io.BytesIO(b"ok"), headers, request.full_url, 200)
+            response.msg = ""
+            return response
+
+    build_opener = urllib.request.build_opener
+    monkeypatch.setattr(
+        urllib.request,
+        "build_opener",
+        lambda handler: build_opener(handler, FakeHTTPSHandler()),
+    )
+    http = HttpIntegration(
+        allowed_hosts=["example.com"],
+        headers={"Authorization": "******"},
+        require_https=True,
+    )
+    if location.startswith("http:"):
+        with pytest.raises(IntegrationError, match="HTTPS is required"):
+            http.post_json("https://example.com/start", {})
+        assert seen == [("https://example.com/start", "******")]
+    else:
+        assert http.post_json("https://example.com/start", {}).body == "ok"
+        assert seen == [
+            ("https://example.com/start", "******"),
+            ("https://example.com/target", "******"),
+        ]
 
 
 def test_http_requires_an_allowlist():

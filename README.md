@@ -39,6 +39,7 @@ the CUDA backend uses PyTorch or CuPy only if you install one.
 - [Install](#install) · [Usage](#usage) · [Concepts](#concepts)
 - [Blocking and quiescence](#blocking-and-quiescence)
 - [Multi-threading](#multi-threading) · [Async execution](#async-execution) · [CUDA](#cuda)
+- [Verified hardware](#verified-hardware) · [Trainium and AWS Neuron](#trainium-and-aws-neuron) · [AWS AI Factories](#aws-ai-factories)
 - [Supervision](#supervision) · [Persistence](#persistence)
 - [Integrations](#integrations) · [MCP servers](#mcp-servers) · [A2A agents](#a2a-agents)
 - [Agent platforms](#agent-platforms) · [Remote A2A agents](#remote-a2a-agents)
@@ -296,6 +297,162 @@ tensors across them (`Tensor.record_stream` in PyTorch). The barrier waits only
 for the devices agents are placed on, so an agent that also queues work on
 another GPU should synchronize it before its step returns. Neither library is a
 dependency, and `import titoos` never imports one.
+
+### Verified hardware
+
+What `CudaBackend` has been checked on so far:
+
+| Environment | Status |
+| --- | --- |
+| Linux x86_64, Python 3.11–3.15, a fake driver with no GPU | Verified in CI on every push: placement, activation, the barrier, asynchronous errors, threaded ticks. |
+| Linux aarch64 (GitHub's Arm runners), Python 3.14, the same fake driver | Runs in CI. It checks the Python code on Arm, but not an NVIDIA Grace CPU or a GPU. |
+| A real NVIDIA GPU with PyTorch or CuPy | **Not verified yet.** The real-GPU tests below exist, but no run has been recorded here. |
+| AWS AI Factory hardware (NVIDIA GPUs, Grace CPUs such as GB200) | **Not verified.** |
+| AWS Trainium | **Not supported** — see [Trainium and AWS Neuron](#trainium-and-aws-neuron). |
+
+The real-GPU tests carry the `gpu` marker. They are skipped wherever PyTorch or
+CuPy sees no CUDA device, so CI without GPUs is unaffected. On a machine with
+GPUs, run them with `TITOOS_REQUIRE_GPU` naming the libraries you installed, so
+that a missing library or GPU fails the run instead of being skipped:
+
+```bash
+pip install -e ".[test]" torch          # or cupy-cuda12x, or both
+TITOOS_REQUIRE_GPU=torch python -m pytest -m gpu -rP
+```
+
+They move tensors between agents on different devices across the barrier,
+place agents on every visible device with `max_workers > 1`, and print the
+machine, Python, library, CUDA and NVIDIA driver versions and each GPU. To
+record a run, add a row with those values, the instance type and the TitoOS
+commit to this table, and keep the rows above for what it did not cover:
+
+| GPU (count) | Instance | CPU | NVIDIA driver | CUDA | PyTorch / CuPy | TitoOS commit |
+| --- | --- | --- | --- | --- | --- | --- |
+| *none recorded yet* | | | | | | |
+
+On a Grace-based system, also run the whole suite (`python -m pytest`) there:
+it is aarch64, and the GPU libraries ship separate Arm builds.
+
+Placement counts live agents only; it does not look at GPU memory. An agent
+that loads a large model should be pinned with `cuda_device` to a device with
+room for it.
+
+### Trainium and AWS Neuron
+
+**Decision: no Trainium support for now. A driver for PyTorch's
+`torch.accelerator` API is the plan, once it can be tested on Trainium.**
+
+- Trainium is programmed through the AWS Neuron SDK, not CUDA, so PyTorch's
+  `torch.cuda` and CuPy see no device on it and `CudaBackend()` raises
+  `CudaUnavailableError`.
+- TorchNeuron (in public beta since Neuron 2.33, on Trn2 and Trn3) is a native
+  PyTorch backend: it registers a `neuron` device through PyTorch's
+  `PrivateUse1` mechanism, and code moves to it by changing `device="cuda"` to
+  `device="neuron"`. It supports PyTorch's device-agnostic `torch.accelerator`
+  API, which has `device_count()`, a `device_index(i)` context manager and
+  `synchronize(i)`.
+- `CudaBackend` reaches the device only through its driver's five members
+  (`name`, `device_count`, `use_device`, `synchronize`, `describe`), so its
+  placement, per-agent activation and end-of-tick barrier do not depend on
+  CUDA. A driver mapping those onto `torch.accelerator` should give Trainium
+  agents the same per-agent device selection and the same barrier. Agents
+  would write `device="neuron"`, not `device="cuda"`; `cuda_device` pins and
+  the "CUDA" in error messages would just be misnamed.
+- What is unknown until it runs on Trainium: whether TorchNeuron queues work
+  asynchronously the way CUDA does, so that `synchronize` is where errors
+  surface; how long a tick takes when `torch.compile` compiles for Neuron on
+  first use; and whether several agents can share a NeuronCore from threads of
+  one process. The older XLA-based `torch-neuronx` (Trn1, Inf2) runs lazily,
+  until a `mark_step`, and is out of scope.
+
+The plan: build that driver on a Trn2 instance, run the real-GPU tests against
+it with `device="neuron"`, and only then ship it (and rename what says
+"CUDA"). If the unknowns above go the wrong way, Trainium would instead need a
+separate backend that compiles and runs agents' graphs itself; that is not
+planned. Until then a driver can be passed in by hand. This sketch is
+**untested** on Trainium:
+
+```python
+import torch
+
+class AcceleratorDriver:
+    name = "torch.accelerator"
+
+    def device_count(self):
+        return torch.accelerator.device_count()
+
+    def use_device(self, index):
+        return torch.accelerator.device_index(index)
+
+    def synchronize(self, index):
+        torch.accelerator.synchronize(index)
+
+    def describe(self, index):
+        return {"type": torch.accelerator.current_accelerator().type}
+
+backend = CudaBackend(driver=AcceleratorDriver())
+```
+
+### AWS AI Factories
+
+[AWS AI Factories](https://aws.amazon.com/about-aws/global-infrastructure/ai-factories/)
+are AWS-managed AI infrastructure — NVIDIA GPUs or Trainium, networking,
+storage, Amazon EC2, Amazon Bedrock and Amazon SageMaker AI — deployed in your
+own data center. TitoOS has **not** been run in one; this is how its parts are
+meant to fit, using only what is described above:
+
+1. **GPU agents on factory instances.** Install TitoOS and PyTorch or CuPy on
+   a GPU instance, run the real-GPU tests as in
+   [Verified hardware](#verified-hardware), then run the kernel with
+   `Kernel(backend=CudaBackend())`. One kernel uses every GPU the process can
+   see; narrow that with `CudaBackend(devices=[...])` or
+   `CUDA_VISIBLE_DEVICES`.
+2. **Model calls that stay in the factory.** `HttpIntegration` reaches only
+   the hosts you list, so naming just the in-factory endpoint keeps agents'
+   model calls from leaving it. Use the host name your factory gives you for
+   Bedrock (or another model endpoint); the one below is a placeholder:
+
+   ```python
+   import os
+   from titoos import AccessPolicy, CudaBackend, Kernel
+   from titoos.integrations import HttpIntegration
+
+   BEDROCK = "bedrock-runtime.factory.example.internal"   # placeholder
+   MODEL_ID = "your-model-id"                             # placeholder
+   api_key = os.environ["AWS_BEARER_TOKEN_BEDROCK"]       # a Bedrock API key
+   kernel = Kernel(
+       backend=CudaBackend(),
+       policy=AccessPolicy({"planner": ["http:post_json"]}),
+   )
+   kernel.install(HttpIntegration(
+       allowed_hosts=[BEDROCK],
+       headers={"Authorization": "Bearer " + api_key},
+       require_https=True,
+       timeout=60,
+   ))
+
+   def planner(ctx):
+       response = ctx.call("http", "post_json",
+           f"https://{BEDROCK}/model/{MODEL_ID}/converse",
+           {"messages": [{"role": "user", "content": [{"text": "Hello"}]}]})
+       ...
+   ```
+
+   `HttpIntegration` sends the headers you give it and does not sign requests
+   with AWS Signature Version 4. Use a Bedrock API key as a bearer token, as
+   above, or an endpoint or gateway that accepts one; for SigV4, write your
+   own integration around the AWS SDK. `require_https=True` rejects HTTP
+   requests and redirects; `describe()` redacts the `Authorization` header.
+3. **A private certificate authority.** If the endpoint's certificate is
+   issued by your own CA, either add the CA to the system trust store
+   (`update-ca-certificates` on Debian and Ubuntu, `update-ca-trust` on Amazon
+   Linux and RHEL), or point `SSL_CERT_FILE` at a PEM file before starting
+   Python. `SSL_CERT_FILE` replaces the default bundle rather than adding to
+   it, so if agents also reach public hosts, put the public CAs in that file
+   too. Never turn verification off instead.
+
+The model calls then run inside a step, under the same barrier, policy,
+audit trail and metrics as any other integration call.
 
 ## Supervision
 
@@ -1075,6 +1232,9 @@ deployment, restarts and secrets. A checklist for running one as a service:
 pip install -e ".[test]"
 python -m pytest
 ```
+
+Tests marked `gpu` need PyTorch or CuPy and a CUDA GPU, and are skipped
+without them; see [Verified hardware](#verified-hardware) to run them.
 
 ## License
 

@@ -42,6 +42,9 @@ include = ["titoos*"]
 
 [tool.pytest]
 testpaths = ["tests"]
+markers = [
+    "gpu: needs PyTorch or CuPy and a CUDA GPU; skipped without them",
+]
 
 [tool.setuptools.package-data]
 "titoos" = ["py.typed"]

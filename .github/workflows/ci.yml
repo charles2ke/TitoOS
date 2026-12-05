@@ -34,6 +34,24 @@ jobs:
       - name: Test
         run: python -m pytest -q -W error::DeprecationWarning
 
+  # Arm servers such as NVIDIA Grace (GB200) run TitoOS on aarch64. This runs
+  # the CPU test suite there; the real-GPU tests are skipped, as on x86_64.
+  test-arm:
+    name: Test (Python 3.14, aarch64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Install
+        run: python -m pip install -e ".[test]"
+      - name: Test
+        run: python -m pytest -q -W error::DeprecationWarning
+
   build:
     name: Build
     runs-on: ubuntu-latest
