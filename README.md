@@ -310,6 +310,13 @@ What `CudaBackend` has been checked on so far:
 | AWS AI Factory hardware (NVIDIA GPUs, Grace CPUs such as GB200) | **Not verified.** |
 | AWS Trainium | **Not supported** — see [Trainium and AWS Neuron](#trainium-and-aws-neuron). |
 
+**Hardware validation remains incomplete.** The real-GPU tests have not passed
+on a real NVIDIA GPU, so the hardware-validation acceptance criterion is not
+met. No AWS AI Factory or Trainium run has been recorded; the Trainium driver
+below is an untested sketch, not evidence of compatibility. Do not treat the
+hardware validation as complete until a required-GPU test run on identified
+hardware passes and its environment is recorded in the table below.
+
 The real-GPU tests carry the `gpu` marker. They are skipped wherever PyTorch or
 CuPy sees no CUDA device, so CI without GPUs is unaffected. On a machine with
 GPUs, run them with `TITOOS_REQUIRE_GPU` naming the libraries you installed, so
