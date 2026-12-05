@@ -557,42 +557,95 @@ def test_cupy_agents_compute_on_their_devices_across_the_barrier():
 @pytest.mark.parametrize("name", LIBRARIES)
 def test_every_device_computes_under_threaded_ticks(name):
     library = _gpu_library(name)
-    backend = CudaBackend(driver=name, max_workers=4)
-    devices = backend.devices
-    workers = [f"worker-{i}" for i in range(2 * len(devices))]
     n = 1 << 20
-    seen, totals = {}, []
+    if name == "cupy":
+        delay_kernel = library.RawKernel(
+            'extern "C" __global__ void delay(unsigned long long cycles) {'
+            "  unsigned long long start = clock64();"
+            "  while (clock64() - start < cycles) {}"
+            "}",
+            "delay",
+        )
 
-    def worker(ctx):
-        # Two steps each, so a placement has to survive the tick barrier.
-        steps = seen.setdefault(ctx.agent.name, [])
-        steps.append((_current_device(library), backend.device_of(ctx.agent.name)))
-        ctx.send("collector", _gpu_range(library, n) * len(steps))
-        if len(steps) == 2:
-            ctx.exit()
+    def delay(cycles):
+        if name == "torch":
+            library.cuda._sleep(cycles)
+        else:
+            delay_kernel((1,), (1,), (library.uint64(cycles),))
 
-    def collector(ctx):
-        for message in ctx.inbox:
-            array = message.payload
-            local = _to_current_device(library, array)
-            totals.append(
-                (_device_of(library, array), _device_of(library, local), int(local.sum()))
+    def run(with_barrier):
+        backend = CudaBackend(driver=name, max_workers=4)
+        devices = backend.devices
+        workers = [f"worker-{i}" for i in range(2 * len(devices))]
+        seen, totals, readiness, buffers = {}, [], [], {}
+
+        def worker(ctx):
+            steps = seen.setdefault(ctx.agent.name, [])
+            steps.append((_current_device(library), backend.device_of(ctx.agent.name)))
+            if len(steps) == 1:
+                source = _gpu_range(library, n)
+                outputs = [library.empty_like(source) for _ in range(2)]
+                events = [library.cuda.Event() for _ in range(2)]
+                delay(1)
+                for output, event in zip(outputs, events):
+                    library.multiply(source, 1, out=output)
+                    event.record()
+                buffers[ctx.agent.name] = source, outputs, events
+                return
+            source, outputs, events = buffers[ctx.agent.name]
+            index = len(steps) - 2
+            delay(300_000_000)
+            library.multiply(source, index + 1, out=outputs[index])
+            events[index].record()
+            ctx.send("collector", (outputs[index], events[index]))
+            if index == 1:
+                ctx.exit()
+
+        def collector(ctx):
+            # Query the whole batch before a copy or sum can wait for any device.
+            readiness.extend(
+                event.query() if name == "torch" else event.done
+                for _, event in (message.payload for message in ctx.inbox)
             )
-        if len(totals) == 2 * len(workers):
-            ctx.exit()
+            if not with_barrier:
+                return
+            for message in ctx.inbox:
+                array, _ = message.payload
+                local = _to_current_device(library, array)
+                totals.append(
+                    (_device_of(library, array), _device_of(library, local), int(local.sum()))
+                )
+            if len(totals) == 2 * len(workers):
+                ctx.exit()
 
-    with Kernel(backend=backend) as kernel:
-        kernel.spawn("collector", collector).cuda_device = devices[0]
-        for worker_name in workers:
-            kernel.spawn(worker_name, worker)
-        kernel.run(max_ticks=10)
+        with Kernel(backend=backend) as kernel:
+            kernel.spawn("collector", collector).cuda_device = devices[0]
+            for worker_name in workers:
+                kernel.spawn(worker_name, worker)
+            kernel.step()  # Allocate, compile and initialize events before the delay.
+            if with_barrier:
+                kernel.run(max_ticks=10)
+            else:
+                backend._synchronize = lambda *args: None
+                try:
+                    kernel.step()
+                    kernel.step()
+                finally:
+                    for device in devices:
+                        backend.driver.synchronize(device)
+        assert kernel.errors == []
+        return devices, workers, seen, totals, readiness
 
-    assert kernel.errors == []
+    def assert_completed(readiness):
+        assert all(readiness), "producer work was not complete at the next tick"
+
+    devices, workers, seen, totals, readiness = run(with_barrier=True)
+    assert len(readiness) == 2 * len(workers)
+    assert_completed(readiness)
     placed = set()
     for worker_name in workers:
-        # Each worker kept one device, and it was current during its steps.
-        ((current, assigned), again) = seen[worker_name]
-        assert current == assigned and again == (current, assigned)
+        ((current, assigned), *again) = seen[worker_name]
+        assert current == assigned and again == [(current, assigned)] * 2
         placed.add(assigned)
     assert placed == set(devices)
     base = n * (n - 1) // 2
@@ -601,6 +654,11 @@ def test_every_device_computes_under_threaded_ticks(name):
     ] * len(workers)
     assert {source for source, _, _ in totals} == set(devices)
     assert {local for _, local, _ in totals} == {devices[0]}
+
+    _, workers, _, _, readiness = run(with_barrier=False)
+    assert len(readiness) == len(workers)
+    with pytest.raises(AssertionError, match="producer work was not complete"):
+        assert_completed(readiness)
 
 
 @gpu
