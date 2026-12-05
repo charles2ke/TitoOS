@@ -56,6 +56,7 @@ class HttpIntegration(Integration):
     ``allowed_hosts`` is mandatory: there is no "allow everything" mode. Hosts
     are matched on the URL's hostname, case-insensitively; a leading ``"."``
     (``".example.com"``) also matches subdomains.
+    Set ``require_https`` to enforce HTTPS on requests and every redirect.
     """
 
     name = "http"
@@ -69,6 +70,7 @@ class HttpIntegration(Integration):
         timeout: float = 10.0,
         headers: Mapping[str, str] | None = None,
         max_bytes: int = 1 << 20,
+        require_https: bool = False,
     ) -> None:
         super().__init__(name)
         self.allowed_hosts = normalize_allowlist(allowed_hosts, "allowed_hosts")
@@ -79,6 +81,7 @@ class HttpIntegration(Integration):
         self.timeout = timeout
         self.max_bytes = max_bytes
         self.headers = dict(headers or {})
+        self.require_https = require_https
 
     def describe(self) -> dict[str, Any]:
         """A safe summary of this integration, with credentials redacted."""
@@ -111,6 +114,8 @@ class HttpIntegration(Integration):
                 "are allowed",
                 operation,
             )
+        if self.require_https and scheme != "https":
+            raise self._fail("HTTPS is required", operation)
         host = (parsed.hostname or "").lower()
         if not host:
             raise self._fail(f"URL has no host: {url!r}", operation)

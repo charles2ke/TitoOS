@@ -427,6 +427,7 @@ meant to fit, using only what is described above:
    kernel.install(HttpIntegration(
        allowed_hosts=[BEDROCK],
        headers={"Authorization": "Bearer " + api_key},
+       require_https=True,
        timeout=60,
    ))
 
@@ -440,8 +441,8 @@ meant to fit, using only what is described above:
    `HttpIntegration` sends the headers you give it and does not sign requests
    with AWS Signature Version 4. Use a Bedrock API key as a bearer token, as
    above, or an endpoint or gateway that accepts one; for SigV4, write your
-   own integration around the AWS SDK. `describe()` redacts the
-   `Authorization` header.
+   own integration around the AWS SDK. `require_https=True` rejects HTTP
+   requests and redirects; `describe()` redacts the `Authorization` header.
 3. **A private certificate authority.** If the endpoint's certificate is
    issued by your own CA, either add the CA to the system trust store
    (`update-ca-certificates` on Debian and Ubuntu, `update-ca-trust` on Amazon
